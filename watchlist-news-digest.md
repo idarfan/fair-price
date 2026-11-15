@@ -1,0 +1,249 @@
+# 規格：到價通知 → 招財貓新聞快報（watchlist-news-digest）
+
+## 執行狀態表（每階段驗證通過即 patch 本表；接續 session 只讀本表＋進行中階段）
+
+| 階段 | 內容 | 狀態 | 驗證證據（指令／輸出摘要） | 審查 |
+|---|---|---|---|---|
+| P0 | 偵察既有程式，填「實測紀錄」 | ⬜ | | |
+| P1 | Python sidecar：報價頁新聞清單 | ⬜ | | |
+| P2 | Rails 選稿＋Markdown 服務 | ⬜ | | |
+| P3 | 美股交易日曆資料表＋爬取時段判斷 | ⬜ | | |
+| P4 | 資料表＋隱性頁面＋入口按鈕 | ⬜ | | |
+| P5 | Telegram 推送招財貓頻道 | ⬜ | | |
+| P6 | pm2 排程（依美東時間、休市不爬） | ⬜ | | |
+| P7 | 端對端驗收 | ⬜ | | |
+
+狀態：⬜ 未開始／🔄 進行中／✅ 通過／❌ 卡關（附原因）。審查欄由異端審查官填寫，未填不得進下一階段。
+
+---
+
+## 目標
+
+讀 `/watchlist` 到價通知清單**前 3 檔**（依頁面拖曳排序），抓 MarketWatch 報價頁的相關新聞，每檔 3 篇，產生 Markdown 快報，推送到 Telegram「招財貓」頻道。
+
+## 硬規則
+
+1. **隱性掛載**：不加 sidebar 項目。路由巢狀在既有 watchlist 下面，唯一入口是 `/watchlist` 頁首的一顆小按鈕「📰 新聞快報」。這是使用者明確要求，取代「新功能須加 sidebar」的通則；「必須有入口」的通則仍然適用。
+2. **語言分工**：瀏覽器爬取只用 Python sidecar，以 `lib/barchart_scrapers/cdp_helper.py`（`prepare_page`／`cdp_navigate`／`cdp_eval`／`close_owned_tabs`）直連 CDP **9222**，不用 Playwright。其他部分（讀 watchlist、選稿、Markdown、推送、排程觸發）都用 Ruby/Rails。
+   - Rails 端呼叫模式比照 `app/services/barchart_scraper_service.rb:605–657` `run_scraper`：`["python3", 腳本, *args]`、`chdir: Rails.root`、`ScraperSlots.with_slot`、`TimedCapture.call(*cmd, timeout: 120)`（120 秒為**推估值，未驗證**，P1 實測後回填）、stdout `JSON.parse` 後依 `status` 白名單（success／partial／error）。
+   - 呼叫前用與 `BarchartScraperService#cdp_available?`（:552–557）相同的判斷：GET `http://127.0.0.1:9222/json/version`，2xx 才往下；否則不啟動 sidecar，記 log「CDP 9222 不在線」。
+   - 9223 cdp-relay 已不存在，禁止重建或引用。
+3. **MarketWatch 資料只能解析 DOM 取得**，禁止呼叫 MarketWatch／Dow Jones 的任何內部 API。sidecar 只關閉自己開的分頁，不可關閉使用者的 Chrome。
+4. **watchlist 直接讀 DB**，不爬 fairprice-ohmy.com 自己的頁面：`User.find_by!(email: ENV.fetch("NEWS_DIGEST_USER_EMAIL", "mr.idarfan@gmail.com")).price_alerts.order(:position, :id)`，`symbol` 去重後取前 N（包含 `active=false` 已觸發者）。
+4a. **權限**：新聞快報所有頁面與動作限 admin（沿用既有 admin 判斷方式，P4 回填實際寫法）；非 admin 一律回 404。
+4b. **分支**：`feature/watchlist-news-digest` 從名人堂 P4.1 分支開出（不從 main）。不得改動名人堂相關檔案。合併順序：P4.1 先合併 main → 本分支 rebase → 發 PR；P7 通過前不合併。規格檔納入版控，每次 patch 狀態表都要 commit。
+5. **不做摘要、不讀文章內文**：每則新聞只列標題原文（不翻譯）、來源、時間、連結。sidecar 不得開啟文章頁。
+6. 新增的 controller 連接新 service 時，**request spec 是必交項目**，涵蓋 route → controller → service 的完整 HTTP 路徑。
+7. 「完成」需要端對端證據（P7）。只有單元測試數字不算完成。
+8. **只在爬取時段爬取**：爬取時段＝美股交易日，美東時間從開盤前 90 分鐘（08:00）到當日收盤。自動排程與「立即產生」按鈕都要先過 `MarketCalendar.crawl_allowed?`（P3）。判斷不通過時，不得啟動 sidecar。P1 開發驗證時手動直接執行 sidecar，不受此限。
+
+## 已實測事實（2026-11-12，內建瀏覽器，已登入）
+
+- **報價頁網址**：`https://www.marketwatch.com/investing/{stock|fund|etf}/{ticker 小寫}`。
+  - TSM、UMC 在 `stock`，SQQQ 在 `fund`（`stock/sqqq` 未驗證）。
+  - 依 stock → fund → etf 順序嘗試，條件是頁面存在 `.element--article`。
+- **新聞卡片**：每則 `div.element--article`。
+  - 時間：`data-timestamp`（epoch ms）。
+  - 標題連結：`.article__headline a`，`href` 要去掉 `?` 之後的部分。
+  - 美東時間：`.article__timestamp[data-est]`。
+  - 來源：`.article__author`，去掉開頭的 `by `／`on `。
+  - 同一篇可能重複出現在多個區塊，要以 URL 去重。
+- **區塊**：
+  - 頁面「News from Dow Jones」區塊實測出現的網域：marketwatch.com、wsj.com、barrons.com、investors.com。以這四個網域判定 Dow Jones 優先。
+  - Other Sources 包括 tipranks、zacks、gurufocus、fool、benzinga 等。
+  - UMC、SQQQ 的 Dow Jones 區塊常是數個月前的舊聞，所以需要時間窗過濾。
+- **watchlist 頁 DOM**（P0 確認 DB 欄位用）：每列 `tr[data-alert-id]`，代號在 `td[data-ownership-symbol]`。2026-11-12 的前 3 檔是 TSM、UMC、SQQQ。
+
+---
+
+## P0 偵察
+
+找出以下項目，填入下方「實測紀錄」。必須附檔案路徑，禁止憑命名猜測。
+
+1. `/watchlist` 的 controller、model、資料表，以及排序欄位（拖曳排序存在哪一欄）。用 `bin/rails routes | grep -i watchlist` 起手。
+2. 到價通知目前發送 Telegram 的 service 路徑、方法簽名、token 和 chat id 從哪個 ENV 讀取。
+3. Rails 呼叫 Python sidecar 的既有寫法，參考 `BarchartScraperService#fetch_pmcc_short_calls`：包括 Python 執行檔路徑、CDP 位址、timeout、如何解析 stdout JSON。
+4. CDP 9222 目前是否在線：`/usr/bin/curl -s http://127.0.0.1:9222/json/version`；並記下 `cdp_available?` 與 cdp_helper 的實際路徑。
+
+**驗證**：實測紀錄四項都有路徑或指令輸出，且 `/usr/bin/curl` 回傳含 `Browser` 欄位的 JSON（修補 02：規格內所有 `curl` 一律寫 `/usr/bin/curl`，避免被 rtk 改寫輸出）：
+```bash
+git checkout -b feature/watchlist-news-digest   # 從目前所在的名人堂 P4.1 分支開
+git add watchlist-news-digest.md && git commit -m "spec: watchlist-news-digest (P0 done)"
+/usr/bin/curl -s http://127.0.0.1:9222/json/version | python3 -c "import json,sys;assert 'Browser' in json.load(sys.stdin);print('P0 OK')"
+```
+
+### 實測紀錄（P0 填）
+| 項目 | 結果 |
+|---|---|
+| watchlist model／表／排序欄 | 路由 `config/routes.rb:122` `resources :watchlist_alerts, path: :watchlist, controller: :stock_alerts, except: [:show]`（collection `reorder`；member `toggle`、`toggle_condition`）。controller `app/controllers/stock_alerts_controller.rb:7` `current_user.price_alerts.order(:position, :id)`；拖曳排序 `reorder`（:50–55）寫 `position`。model `app/models/price_alert.rb`（`belongs_to :user`、`before_create :set_position`＝該使用者最大 position＋1）。表 `price_alerts`（`db/schema.rb:666`）：`symbol`、`position integer default 0`、`active`、`triggered_at`、`user_id`…，`position` 有索引。**每個使用者各自一份**：正式庫 users 6、只有 user_id=3（admin）有 9 筆；前 3 檔 TSM(pos 0)、UMC(1)、SQQQ(2, active=false 已觸發)，與規格實測一致。 |
+| Telegram service／ENV | `app/services/telegram_service.rb`：`TelegramService.new(chat_id: nil)`，讀 `ENV["TELEGRAM_BOT_TOKEN"]`、`ENV["TELEGRAM_CHAT_ID"]`（`chat_id:` 可覆寫）；`#send_message(text)` POST `sendMessage`，固定 `parse_mode: "HTML"`、timeout 10 秒，**回傳 true/false**（不回 `message_id`、不支援 `disable_web_page_preview`、不切段）。到價通知呼叫端：`app/services/stock_price_checker.rb:8,58–70`（`StockPriceChecker#send_notification`），由 `lib/tasks/stock_alerts.rake:6` 執行；`market_open?`（:36–43）只判斷週末＋美東 09:30–16:00，**不含假日**。 |
+| sidecar 呼叫模式 | Rails：`app/services/barchart_scraper_service.rb:605–657` `run_scraper(type, extra_args:, timeout:)`：`cmd = ["python3", "lib/barchart_scrapers/#{type}_scraper.py", symbol, *extra_args]`（`/usr/bin/python3` 3.12.3，非 venv），`chdir: Rails.root`；先取 `ScraperSlots.with_slot` 全站名額；有時限的 type 經 `TimedCapture.call(*cmd, timeout:)`（`app/services/timed_capture.rb`，子程序開獨立 process group，逾時 TERM→5 秒→KILL），時限表 `SCRAPER_TIMEOUTS_S`（:31），不在表上不設時限；stdout `JSON.parse`，依 `status` 白名單（success／partial／…，其餘原樣上拋）；exit 非 0 取 stderr。Python：`lib/barchart_scrapers/cdp_helper.py`（`CDP_BASE = "http://127.0.0.1:9222"`，直接走 WebSocket，未使用 Playwright；自開分頁、只關自己開的分頁 `close_owned_tabs`）。`pmcc_short_call_scraper.py:41` 由 `cdp_helper` 匯入 `prepare_page`／`cdp_eval`／`cdp_navigate`。 |
+| CDP 9222 狀態／cdp_available? 路徑 | `cdp_available?`：`app/services/barchart_scraper_service.rb:552–557`（GET `http://127.0.0.1:9222/json/version`）；cdp_helper：`lib/barchart_scrapers/cdp_helper.py:19`（`CDP_BASE`）。9222 → HTTP 200 `Browser: Chrome/157.0.8103.51`（`chrome-cdp-keeper`→`~/chrome-cdp-keeper/ports/9222.sh`）。9223 → HTTP 000 無回應，`ss -tlnp` 無監聽、`pm2 jlist` 無 `cdp-relay`、repo 程式碼無 9223 引用（**依修補 01 改用 9222**）。9224 → 200 同版本（Playwright MCP 用，非爬蟲）。 |
+| 補充：cache store（P3 用） | development `:memory_store`（`ActiveSupport::Cache::MemoryStore`，只活在單一程序內）；production `[:file_store, "tmp/cache/"]`。pm2 啟動的 rake 每次都是新程序 → 依修補 01，P3 年度過期通知改用檔案旗標 `tmp/state/`。 |
+
+## P1 sidecar：報價頁新聞清單
+
+檔案：`lib/marketwatch_scrapers/quote_news_scraper.py`。以 `sys.path` 引用 `lib/barchart_scrapers/cdp_helper.py`，不得複製一份。只關自己開的分頁。
+
+- 輸入：`--tickers TSM,UMC,SQQQ --mode list`
+- 輸出到 stdout，只能有單一 JSON：
+  ```json
+  {"status":"success",
+   "results":{"TSM":{"quote_url":"...","items":[{"title":"","url":"","ts":0,"source":"","host":""}]},
+              "XXX":{"error":"not_found"}}}
+  ```
+- 最外層 `status`：全部代號成功為 `success`；部分代號 error 為 `partial`；CDP 連不上為 `error`。（修補 01）
+- 每檔回傳頁面上的全部卡片（已去重），不在 sidecar 內選稿。
+
+**驗證**（一律以 P0 查到的既有寫法執行 sidecar）：
+```bash
+python3 lib/marketwatch_scrapers/quote_news_scraper.py --tickers TSM,UMC,SQQQ --mode list > /tmp/mw.json
+python3 -c "import json;d=json.load(open('/tmp/mw.json'));assert d['status']=='success';r=d['results'];assert all(len(r[t]['items'])>=3 for t in ['TSM','UMC','SQQQ']);assert '/fund/sqqq' in r['SQQQ']['quote_url'];assert all(i['title'] and i['url'].startswith('http') and i['ts']>0 for t in r for i in r[t]['items']);print('P1 OK')"
+```
+另外跑一個不存在的代號（例如 `ZZZZQ`），必須輸出 `error`，且 exit code 為 0。
+
+## P2 Rails：選稿＋Markdown
+
+Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整，調整後回填本表。
+
+- **前 N 檔**：依 P0 找到的排序欄取前 `N`（預設 3）。不分「監控中／已觸發」，全部列入。同一代號有多筆通知時，去重後再取前 N。
+- **選稿規則**（每檔 `per`，預設 3；時間窗 `days`，預設 7）：
+  1. 丟棄 `ts` 早於現在減 `days` 天的文章。
+  2. Dow Jones 網域的文章按時間新到舊排在前面，接著是其他來源按時間新到舊。取前 `per` 篇。
+  3. 不足 `per` 篇就照實列出，不補舊聞。0 篇時顯示「近期無相關新聞」。
+- 時間顯示一律轉成台北時間，格式 `MM/DD HH:MM`。
+- 「現在」一律由參數注入（預設 `Time.current`），以便測試使用固定時間。
+- **Markdown 格式**（固定）：
+  ```
+  # 🐱 招財貓新聞快報｜YYYY-MM-DD HH:MM
+  > 來源：到價通知清單前 N 檔 × MarketWatch 相關新聞（台北時間）
+  ## TSM
+  1. **[標題原文](url)**
+     - 來源｜MM/DD HH:MM
+  _僅供參考，不構成投資建議_
+  ```
+
+**驗證**：`bundle exec rspec spec/services/news_digest_service_spec.rb` 全綠。至少涵蓋以下情境：
+- 過期文章被丟棄
+- Dow Jones 優先
+- 同 URL 去重
+- 同代號多筆通知去重
+- 不足 per 篇
+- 0 篇
+- 單一代號回 error 時其他代號照常輸出
+- 時區轉換：用固定 fixture，`ts=1794374940000` 必須顯示為 `11/11 13:29`
+- 標題與 sidecar 回傳的 `title` 逐字相同（不翻譯、不截斷）；每則新聞只有「標題連結」與「來源｜時間」兩行
+
+## P3 美股交易日曆資料表＋爬取時段判斷
+
+- **Migration** `market_holidays`：
+  - 欄位：`date:date unique`、`name:string`、`kind:string`（`closed`／`early_close`）、`close_time:string null`（early_close 時填 `"13:00"`，美東時間）
+- **Seed** `db/seeds/market_holidays.rb`：資料來源是 NYSE 官方頁 https://www.nyse.com/markets/hours-calendars（2026-11-12 擷取），照抄下表，不得自行推算。
+  - `closed`：
+    - 2026：01-01、01-19、02-16、04-03、05-25、06-19、07-03、09-07、11-26、12-25
+    - 2027：01-01、01-18、02-15、03-26、05-31、06-18、07-05、09-06、11-25、12-24
+    - 2028：01-17、02-21、04-14、05-29、06-19、07-04、09-04、11-23、12-25（2028-01-01 為週六，不放假）
+  - `early_close`（13:00 ET）：2026-11-27、2026-12-24、2027-11-26、2028-07-03、2028-11-24
+  - seed 要可重跑：以 `date` 做 upsert。
+- **`app/services/market_calendar.rb`**：一律用 `America/New_York` 時區，夏令時間由 ActiveSupport 處理，禁止寫死 UTC 偏移。
+  - `trading_day?(date)`：週一到週五，而且不在 `closed` 名單。
+  - `session(date)`：開盤 09:30；收盤 16:00，early_close 日為 13:00。
+  - `open_now?(at = Time.current)`：交易日，而且時間落在 session 內。
+  - `crawl_allowed?(at = Time.current)`：交易日，而且時間落在 `[開盤 − PRE_OPEN_MINUTES, 收盤)` 之間。`PRE_OPEN_MINUTES` 預設 90，可用 ENV `NEWS_DIGEST_PRE_OPEN_MINUTES` 覆寫。
+  - `next_crawl_window(at)`：下一個可爬取的起始時刻，供頁面顯示用。
+  - **資料過期警示**：查詢日期所在年份在表中沒有任何資料時，記 log warning，並經由既有 Telegram service 通知 admin，每個年份最多通知一次。用檔案旗標 `tmp/state/market_calendar_stale_alert_{year}` 記錄（存在即視為已通知；目錄不存在時自動建立）。不用 `Rails.cache`（development 是 memory_store，跨程序不保留）。此時一律判斷為不開市，寧可不爬。
+- 每年 12 月要人工更新下一年度的 seed。在本規格與 seed 檔頂端註明這一點。
+
+**驗證**：`bundle exec rspec spec/services/market_calendar_spec.rb` 全綠，至少涵蓋：
+- 2026-11-26 10:00 ET → false（感恩節）
+- 2026-11-27 12:59 ET → true；13:00 ET → false（提早收盤）
+- 2026-11-28 → false（週六）
+- 2026-11-30 09:29 ET → false；09:30 ET → true
+- 夏令時間：2027-03-15（EDT）10:00 ET → true，而且台北時間顯示為 22:00
+- `crawl_allowed?`：2026-11-30 07:59 ET → false；08:00 ET → true
+- `crawl_allowed?`：2026-11-27 12:59 ET → true；13:00 ET → false
+- `crawl_allowed?`：2026-11-26 08:30 ET → false（休市日）
+- 查詢 2029 年任一日 → false，並觸發過期警示
+- 連續兩次查詢 2029 年，Telegram stub 只被呼叫 1 次（修補 01）
+
+`bin/rails runner 'p MarketHoliday.count'` 輸出 34（closed 29＋early_close 5）。
+
+## P4 資料表＋隱性頁面
+
+- **Migration** `news_digests`：
+  - 欄位：`trading_date:date`（美東交易日）、`markdown:text`、`tickers:jsonb`、`generated_at:datetime`、`posted_at:datetime null`、`post_error:text null`
+  - 索引：`generated_at`；`trading_date` 設 unique，確保同一交易日只產生一份（P6 冪等用）
+- **路由**：巢狀在既有 watchlist 資源下，例如 `resources :news_digests, only: [:index, :show, :create]`，再加 member `post :publish`（action 本身在 P5 實作；P4 先只加路由）。實際寫法依 P0 查到的 watchlist 路由調整。
+  - 最終路徑形如 `/watchlist/news_digests`。
+- **頁面**（Phlex，沿用 watchlist 頁的版型元件）：
+  - index：最近 30 筆，欄位為時間、代號、是否已推送。
+  - show：Markdown 渲染結果。「推送到招財貓」按鈕在 P5 加入。
+  - create：「立即產生」，呼叫 P2 service。執行時要顯示 loading，避免重複送出。
+    - 不在爬取時段時，按鈕改為 disabled，並顯示「非爬取時段，下次可爬取：{美東時間}／{台北時間}」。後端也要擋，不能只靠前端。
+    - 同一交易日已有快報時，改為顯示「查看今日快報」。
+- **入口**：`/watchlist` 頁首加一顆小按鈕「📰 新聞快報」，連到 index。**不加 sidebar 項目。**
+
+**驗證**：
+- `bin/rails routes | grep news_digests` 顯示巢狀路徑。
+- `grep -rl news_digest app/ | grep -iE 'sidebar|layout'` 無輸出，證明沒有加到 sidebar 或 layout。
+- **request spec**（必交）：GET index 回 200；POST create 在爬取時段內會呼叫 service（stub sidecar）並 redirect 到 show；時段外（stub `MarketCalendar.crawl_allowed?` 為 false）不呼叫 service，並回傳提示；未登入時被擋；非 admin 登入回 404。
+
+## P5 Telegram 推送
+
+- `app/services/telegram_service.rb`：**現有 `send_message` 不改**（到價通知仍用它）。新增 `send_message_detailed(text, disable_web_page_preview: true)`，同樣以 `parse_mode: "HTML"` POST `sendMessage`，回傳 `{ok: Boolean, message_id: Integer|nil, error: String|nil}`。
+- 頻道用 `TelegramService.new(chat_id: ENV.fetch("ZHAOCAIMAO_CHAT_ID"))`（頻道 id 或 `@頻道名`）。bot 必須是該頻道的管理員。
+- 切段（≤ 3900 字）由新聞服務負責，逐段呼叫 `send_message_detailed`；任一段失敗即停止，並記錄 `post_error`。
+- Markdown 轉成 Telegram HTML（`parse_mode: HTML`），規則：
+  - 先對整行做 HTML escape，再轉換標記，順序不可顛倒；`href` 內的 `"` 要另外 escape。
+  - `#`／`##` → `<b>`
+  - `**[t](u)**` → `<b><a href="u">t</a></b>`
+  - `>` 開頭 → `<i>`
+  - `_文字_`（整行）→ `<i>`
+  - `   - ` 子項 → `    • `
+- 每段 ≤ 3900 字，超過就以段落為單位切分送出。`disable_web_page_preview: true`。
+- 成功時記錄 `posted_at`；失敗時記錄 `post_error`，頁面上要顯示失敗原因。
+
+**驗證**：
+- rspec：轉換結果與 fixture 一致（含 `&<>` escape、超長切段）。
+- `spec/services/telegram_service_spec.rb` 目前不存在。改動 TelegramService 之前，先替現有 `send_message` 補特性測試（成功回 true、HTTP 失敗回 false、`parse_mode: "HTML"`、使用 `chat_id:` 覆寫），在**未改動的程式碼**上跑綠並 commit；之後新增 `send_message_detailed`，同一支測試檔要全綠，並涵蓋新方法的成功／失敗。（修補 01、02）
+- **request spec**（必交）：POST publish 會呼叫推送 service（stub Telegram）並寫入 `posted_at`；推送失敗時寫入 `post_error`，show 頁顯示失敗原因。
+- show 頁出現「推送到招財貓」按鈕。
+- 實際推送：**第一次真發之前要在對話中取得使用者同意**。發送後附上 Telegram API 回傳的 `message_id`，以及頻道畫面截圖。
+
+## P6 pm2 排程（依美東時間、休市不爬）
+
+- 新增 rake task `news_digest:run`，依序：
+  1. `MarketCalendar.crawl_allowed?` 為 false → log「非爬取時段，略過」，exit 0，**不得啟動 sidecar**。時段起點即開盤前 `PRE_OPEN_MINUTES`（預設 90 分鐘，也就是 08:00 ET）。
+  2. 該 `trading_date` 已有快報 → log「今日已產生，略過」，exit 0（冪等）。
+  3. 產生快報並推送。成功時 log「推送成功 message_id=…」；推送失敗時 exit 1。
+- pm2 cron 用台北時間觸發，每 15 分鐘一次，只跑 20:00–22:59（`*/15 20-22 * * *`）。是否真的執行，交給上面的美東時間判斷決定。
+  - 美東 08:00 換算台北時間：冬令 21:00，夏令 20:00。兩者都在使用者電腦開機時段（約 12:00–23:00）內。
+  - 若目標時刻電腦未開機，之後的觸發只要仍在爬取時段內就會補跑。因為有冬令／夏令落差，cron 範圍要涵蓋到 22:59。
+- 沿用既有 pm2 設定檔，不另開 systemd。
+
+**驗證**：
+- `pm2 list` 看得到該 job。
+- `bundle exec rspec spec/tasks/news_digest_run_spec.rb` 全綠。用 `travel_to`，sidecar 與 Telegram 都 stub：
+  - 休市日 → log「非爬取時段，略過」，sidecar 呼叫次數為 0
+  - 交易日 07:59 ET → 略過，sidecar 呼叫次數為 0
+  - 交易日 08:00 ET → 產生並推送
+  - 同一交易日連跑兩次 → 第二次 log「今日已產生，略過」
+- 實機：在爬取時段內等 pm2 自動觸發一次，`pm2 logs` 出現「推送成功 message_id=…」。
+
+## P7 端對端驗收（核心用例：預設參數，不帶任何 override）
+
+> 必須在爬取時段內執行：交易日，台北時間冬令 21:00 起、夏令 20:00 起。時段外跑出的結果不算數。
+> 執行前先 `pm2 stop` 該 job，並確認當日沒有快報（否則按鈕會變成「查看今日快報」）。驗收完再 `pm2 start`。
+
+1. 用 Playwright 開 `/watchlist`，記下 DOM 前 3 檔代號。
+2. 在 `/watchlist` 點「📰 新聞快報」→「立即產生」。截圖，要能看到網址列。
+3. 交叉比對：
+   - show 頁的 3 個代號必須與步驟 1 相同，順序也相同。
+   - 每檔新聞的標題必須能在對應 MarketWatch 報價頁的 DOM 找到。列出比對表：代號、標題、報價頁上是否存在。
+   - 每篇時間都在 7 天內。
+4. 按「推送到招財貓」，附頻道截圖。
+
+**驗證**：上述 4 項證據齊全才能標 ✅。「有輸出」不等於「輸出正確」。
+
+## 待辦（不在本規格範圍）
+- `app/services/stock_price_checker.rb:36–43` `market_open?` 未排除美股假日，可改用 P3 的 `MarketCalendar.open_now?`。由使用者另行決定。
