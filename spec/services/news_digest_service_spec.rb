@@ -145,6 +145,47 @@ RSpec.describe NewsDigestService do
       expect(section(result.markdown, "SQQQ").strip).to eq("⚠️ 抓取失敗")
     end
 
+    # 修補 04：區塊之間空一行，kramdown（與 MarkdownRendering 相同的 GFM 輸入）渲染結構正確。
+    it "kramdown 渲染：blockquote 只含來源說明那一行，h2 數量等於代號數" do
+      allow(fetcher).to receive(:call).and_return(payload(
+        "TSM" => ok(item("A", host: "wsj.com", hours_ago: 1)), "UMC" => ok, "SQQQ" => { "error" => "not_found" }
+      ))
+      html = Nokogiri::HTML(Kramdown::Document.new(service.call.markdown, input: "GFM").to_html)
+
+      quotes = html.css("blockquote")
+      expect(quotes.size).to eq(1)
+      expect(quotes.first.text.strip).to eq("來源：到價通知清單前 3 檔 × MarketWatch 相關新聞（台北時間）")
+      expect(html.css("h2").map(&:text)).to eq(%w[TSM UMC SQQQ])
+    end
+
+    it "每檔段落：## 代號與內容之間空一行（核准的固定格式）" do
+      allow(fetcher).to receive(:call).and_return(payload("TSM" => ok(item("A", host: "wsj.com", hours_ago: 1)), "UMC" => ok, "SQQQ" => ok))
+
+      expect(service.call.markdown).to include("## TSM\n\n1. **[A](").and include("## UMC\n\n近期無相關新聞")
+    end
+
+    it "標題含 [ ] ( )、網址含 ( )：跳脫後 kramdown 渲染的 <a> 文字逐字等於原標題，href 的括號編碼" do
+      title = "Nvidia [NVDA] beats (again)"
+      url   = "https://www.wsj.com/articles/nvidia_(earnings)"
+      allow(fetcher).to receive(:call).and_return(payload(
+        "TSM" => ok(item(title, host: "wsj.com", hours_ago: 1, url: url)), "UMC" => ok, "SQQQ" => ok
+      ))
+      markdown = service.call.markdown
+      link = Nokogiri::HTML(Kramdown::Document.new(markdown, input: "GFM").to_html).at_css("h2 + ol a")
+
+      expect(markdown).to include('**[Nvidia \[NVDA\] beats (again)](https://www.wsj.com/articles/nvidia_%28earnings%29)**')
+      expect(link.text).to eq(title)
+      expect(link["href"]).to eq("https://www.wsj.com/articles/nvidia_%28earnings%29")
+    end
+
+    it "標題含反斜線：跳脫後渲染仍逐字相同" do
+      title = 'Odd \ slash [x]'
+      allow(fetcher).to receive(:call).and_return(payload("TSM" => ok(item(title, host: "wsj.com", hours_ago: 1, url: "https://www.wsj.com/a")), "UMC" => ok, "SQQQ" => ok))
+      link = Nokogiri::HTML(Kramdown::Document.new(service.call.markdown, input: "GFM").to_html).at_css("h2 + ol a")
+
+      expect(link.text).to eq(title)
+    end
+
     it "sidecar 回 error：不產生 Markdown，回傳錯誤原因" do
       allow(fetcher).to receive(:call).and_return({ "status" => "error", "error" => "all tickers failed", "results" => {} })
       result = service.call

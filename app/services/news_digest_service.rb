@@ -63,7 +63,7 @@ class NewsDigestService
       *symbols.map { |sym| ticker_section(sym, results[sym]) },
       DISCLAIMER
     ]
-    # 區塊之間空一行：避免 kramdown 把緊接在 > 後面的 ## 當成引言延續（規格範例沒有空行，內容不變）。
+    # 區塊之間空一行（修補 04 核准的固定格式）：不空行時 kramdown 會把 > 之後的 ## 起全部吞進引言。
     "#{blocks.join("\n\n")}\n"
   end
 
@@ -73,14 +73,14 @@ class NewsDigestService
     else
              news_lines(select(result["items"] || []))
     end
-    "## #{symbol}\n#{body}"
+    "## #{symbol}\n\n#{body}"
   end
 
   def news_lines(items)
     return NO_NEWS if items.empty?
 
     items.each_with_index.map do |item, i|
-      "#{i + 1}. **[#{item['title']}](#{item['url']})**\n   - #{source_of(item)}｜#{format_time(item['ts'])}"
+      "#{i + 1}. **[#{escape_title(item['title'])}](#{escape_url(item['url'])})**\n   - #{source_of(item)}｜#{format_time(item['ts'])}"
     end.join("\n")
   end
 
@@ -99,6 +99,12 @@ class NewsDigestService
     h = host.to_s.delete_prefix("www.")
     DOW_JONES_HOSTS.any? { |d| h == d || h.end_with?(".#{d}") }
   end
+
+  # 修補 04：標題含 ] 時 [標題](url) 會斷掉 → \ [ ] 前面各加 \（渲染後仍是原字）；P5 轉 Telegram 時再還原。
+  def escape_title(title) = title.to_s.gsub(/[\\\[\]]/) { |c| "\\#{c}" }
+
+  # 修補 04：網址含 ) 會提前結束連結 → ( ) 改成 %28 %29。
+  def escape_url(url) = url.to_s.gsub("(", "%28").gsub(")", "%29")
 
   # 修補 03 C：source 為空時以 host 補位（去掉 www.）。
   def source_of(item) = item["source"].presence || item["host"].to_s.delete_prefix("www.")
