@@ -135,14 +135,28 @@ Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整
   - `partial`：照常產生快報。失敗的代號依 `error` 類型顯示：`time_budget_exceeded` →「⚠️ 逾時未取得」，其他 →「⚠️ 抓取失敗」。
 - 「現在」一律由參數注入（預設 `Time.current`），以便測試使用固定時間。
 - **Markdown 格式**（固定）：
-  ```
-  # 🐱 招財貓新聞快報｜YYYY-MM-DD HH:MM
-  > 來源：到價通知清單前 N 檔 × MarketWatch 相關新聞（台北時間）
-  ## TSM
-  1. **[標題原文](url)**
-     - 來源｜MM/DD HH:MM
-  _僅供參考，不構成投資建議_
-  ```
+
+```
+# 🐱 招財貓新聞快報｜YYYY-MM-DD HH:MM
+
+> 來源：到價通知清單前 N 檔 × MarketWatch 相關新聞（台北時間）
+
+## TSM
+
+1. **[標題原文](url)**
+   - 來源｜MM/DD HH:MM
+
+## UMC
+
+1. **[標題原文](url)**
+   - 來源｜MM/DD HH:MM
+
+_僅供參考，不構成投資建議_
+```
+
+> 標題列、來源說明、每檔段落、免責聲明之間各空一行。不空行時，kramdown 會把 `##` 以後的內容全部吞進引言框（P2 審查實測）。P5 的 fixture 以空行版為準。（修補 04）
+
+- **標題與網址跳脫**（修補 04）：標題中的 `\`、`[`、`]` 各自前面加 `\`；網址中的 `(`、`)` 改成 `%28`、`%29`。（標題含 `]` 時，Markdown 的 `[標題](url)` 連結語法本身就會斷掉，所以從 P2 產生 Markdown 時就處理；P5 的還原規則見 P5。）
 
 **驗證**：`bundle exec rspec spec/services/news_digest_service_spec.rb` 全綠。至少涵蓋以下情境：
 - 過期文章被丟棄
@@ -154,6 +168,8 @@ Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整
 - 單一代號回 error 時其他代號照常輸出
 - 時區轉換：用固定 fixture，`ts=1794374940000` 必須顯示為 `11/11 13:29`
 - 標題與 sidecar 回傳的 `title` 逐字相同（不翻譯、不截斷）；每則新聞只有「標題連結」與「來源｜時間」兩行
+- 用 kramdown 渲染產出的 Markdown：`<blockquote>` 只能包含來源說明那一行，`<h2>` 數量必須等於代號數（修補 04）
+- 標題 `Nvidia [NVDA] beats (again)`：kramdown 渲染後 `<a>` 的文字逐字等於原標題（修補 04）
 
 ## P3 美股交易日曆資料表＋爬取時段判斷
 
@@ -203,6 +219,7 @@ Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整
     - 不在爬取時段時，按鈕改為 disabled，並顯示「非爬取時段，下次可爬取：{美東時間}／{台北時間}」。後端也要擋，不能只靠前端。
     - 同一交易日已有快報時，改為顯示「查看今日快報」。
     - sidecar 頂層 status＝`error` 時不產生快報，在頁面上顯示錯誤原因（修補 03 A）。
+    - 「立即產生」先套用既有的 `CdpPrecheckable`（`app/controllers/concerns/cdp_precheckable.rb`）。CDP 離線時直接擋下、不呼叫服務，頁面顯示「CDP 9222 不在線」。request spec 要涵蓋 CDP 離線的情況。（修補 04）
 - **入口**：`/watchlist` 頁首加一顆小按鈕「📰 新聞快報」，連到 index。**不加 sidebar 項目。**
 
 **驗證**：
@@ -217,6 +234,7 @@ Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整
 - 切段（≤ 3900 字）由新聞服務負責，逐段呼叫 `send_message_detailed`；任一段失敗即停止，並記錄 `post_error`。
 - Markdown 轉成 Telegram HTML（`parse_mode: HTML`），規則：
   - 先對整行做 HTML escape，再轉換標記，順序不可顛倒；`href` 內的 `"` 要另外 escape。
+  - 標題連結的文字：先把 P2 加的 `\[`、`\]`、`\\` 還原，再做 HTML escape（修補 04）。
   - `#`／`##` → `<b>`
   - `**[t](u)**` → `<b><a href="u">t</a></b>`
   - `>` 開頭 → `<i>`
@@ -226,7 +244,7 @@ Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整
 - 成功時記錄 `posted_at`；失敗時記錄 `post_error`，頁面上要顯示失敗原因。
 
 **驗證**：
-- rspec：轉換結果與 fixture 一致（含 `&<>` escape、超長切段）。
+- rspec：轉換結果與 fixture 一致（含 `&<>` escape、超長切段）。fixture 以 P2 空行版為準，並含標題 `Nvidia [NVDA] beats (again)`：轉成 Telegram HTML 後 `<a>` 的文字逐字等於原標題（修補 04）。
 - `spec/services/telegram_service_spec.rb` 目前不存在。改動 TelegramService 之前，先替現有 `send_message` 補特性測試（成功回 true、HTTP 失敗回 false、`parse_mode: "HTML"`、使用 `chat_id:` 覆寫），在**未改動的程式碼**上跑綠並 commit；之後新增 `send_message_detailed`，同一支測試檔要全綠，並涵蓋新方法的成功／失敗。（修補 01、02）
 - **request spec**（必交）：POST publish 會呼叫推送 service（stub Telegram）並寫入 `posted_at`；推送失敗時寫入 `post_error`，show 頁顯示失敗原因。
 - show 頁出現「推送到招財貓」按鈕。
