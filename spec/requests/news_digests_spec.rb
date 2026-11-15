@@ -181,7 +181,7 @@ RSpec.describe "招財貓新聞快報 /watchlist/news_digests", type: :request d
 
         page = Nokogiri::HTML(response.body)
         expect(page.at_css("[data-news-digest-post-error]").text)
-          .to eq("推送失敗原因：第 1/1 段起失敗，重推會從第 1 段重發：HTTP 400：Bad Request: chat not found")
+          .to eq("推送失敗原因：第 1/1 段起失敗（確定未送出），重推會從第 1 段重發：HTTP 400：Bad Request: chat not found")
         expect(page.at_css("button[data-news-digest-publish]")).to be_present
         expect(digest.reload.posted_at).to be_nil
       end

@@ -71,7 +71,7 @@ RSpec.describe TelegramService do
 
       result = described_class.new(chat_id: "@zhaocaimao").send_message_detailed("<b>hi</b>")
 
-      expect(result).to eq(ok: true, message_id: 42, error: nil)
+      expect(result).to eq(ok: true, message_id: 42, error: nil, delivery_unknown: false)
       expect(WebMock).to have_requested(:post, endpoint)
         .with(body: { chat_id: "@zhaocaimao", text: "<b>hi</b>", parse_mode: "HTML",
                       disable_web_page_preview: true }.to_json).once
@@ -91,22 +91,38 @@ RSpec.describe TelegramService do
 
       result = described_class.new.send_message_detailed("x")
 
-      expect(result).to eq(ok: false, message_id: nil, error: "HTTP 400：Bad Request: can't parse entities")
+      expect(result).to eq(ok: false, message_id: nil, error: "HTTP 400：Bad Request: can't parse entities",
+                           delivery_unknown: false)
     end
 
-    it "回應不是 JSON：ok false，error 帶狀態碼" do
+    it "回應不是 JSON：ok false，error 帶狀態碼（有收到回應 → 確定結果，不是不明）" do
       stub_request(:post, endpoint).to_return(status: 502, body: "<html>Bad Gateway</html>")
 
-      expect(described_class.new.send_message_detailed("x")).to eq(ok: false, message_id: nil, error: "HTTP 502")
+      expect(described_class.new.send_message_detailed("x"))
+        .to eq(ok: false, message_id: nil, error: "HTTP 502", delivery_unknown: false)
     end
 
-    it "逾時：ok false，error 帶例外類別" do
-      stub_request(:post, endpoint).to_raise(Net::ReadTimeout)
+    # 質詢 3：送出後才斷線／讀取逾時，Telegram 可能已收到 → 結果不明；連線前就失敗 → 確定未送出。
+    [ Net::ReadTimeout, Errno::ECONNRESET, EOFError ].each do |error_class|
+      it "#{error_class}（請求可能已送達）：ok false，delivery_unknown true，不丟例外" do
+        stub_request(:post, endpoint).to_raise(error_class)
 
-      result = described_class.new.send_message_detailed("x")
+        result = described_class.new.send_message_detailed("x")
 
-      expect(result[:ok]).to be(false)
-      expect(result[:error]).to start_with("Net::ReadTimeout")
+        expect(result).to include(ok: false, message_id: nil, delivery_unknown: true)
+        expect(result[:error]).to start_with(error_class.name)
+      end
+    end
+
+    [ Net::OpenTimeout, Net::WriteTimeout, SocketError, Errno::ECONNREFUSED, OpenSSL::SSL::SSLError ].each do |error_class|
+      it "#{error_class}（請求沒有送達）：ok false，delivery_unknown false，不丟例外" do
+        stub_request(:post, endpoint).to_raise(error_class)
+
+        result = described_class.new.send_message_detailed("x")
+
+        expect(result).to include(ok: false, message_id: nil, delivery_unknown: false)
+        expect(result[:error]).to start_with(error_class.name)
+      end
     end
   end
 end

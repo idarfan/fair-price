@@ -239,7 +239,7 @@ _僅供參考，不構成投資建議_
 
 ## P5 Telegram 推送
 
-- `app/services/telegram_service.rb`：**現有 `send_message` 不改**（到價通知仍用它）。新增 `send_message_detailed(text, disable_web_page_preview: true)`，同樣以 `parse_mode: "HTML"` POST `sendMessage`，回傳 `{ok: Boolean, message_id: Integer|nil, error: String|nil}`。
+- `app/services/telegram_service.rb`：**現有 `send_message` 不改**（到價通知仍用它）。新增 `send_message_detailed(text, disable_web_page_preview: true)`，同樣以 `parse_mode: "HTML"` POST `sendMessage`，回傳 `{ok: Boolean, message_id: Integer|nil, error: String|nil, delivery_unknown: Boolean}`。`delivery_unknown` 為 true 表示請求已送出但沒收到回應（`Net::ReadTimeout`、`Errno::ECONNRESET`、`EOFError`），訊息可能已送達；連線、TLS 交握、寫入階段的失敗與有收到 HTTP 回應的失敗都是 false（zhaocaimao_push_fix_spec.md P2 r2，質詢 3）。
 - 頻道用 `TelegramService.new(chat_id: ENV.fetch("ZHAOCAIMAO_CHAT_ID"))`（頻道 id 或 `@頻道名`）。bot 必須是該頻道的管理員。
 - 切段（≤ 3900 字）由新聞服務負責，逐段呼叫 `send_message_detailed`；任一段失敗即停止，並記錄 `post_error`。
 - Markdown 轉成 Telegram HTML（`parse_mode: HTML`），規則：
@@ -258,8 +258,8 @@ _僅供參考，不構成投資建議_
 - 成功時記錄 `posted_at`；失敗時記錄 `post_error`，頁面上要顯示失敗原因。
 - **重複推送與連點**（2026-11-15 使用者裁示）：
   - 推送成功（`posted_at` 有值）後，show 頁不再顯示「推送到招財貓」，改顯示「已推送 MM/DD HH:MM」。後端 publish 也要拒絕執行，提示「已推送過」，不呼叫推送 service。用舊分頁或直接 POST 都不能重發。
-  - 部分成功採簡單版：維持整份重發，不記錄段數。第 N 段失敗時，`post_error` 要寫明「第 N/總段數 段起失敗，重推會從第 1 段重發」。若實測發現部分失敗常發生，再到 P6 改成接續發送（新增 `posted_segments`）。
-  - 防連點：前端按下後立即 disable（`submit-once`）。後端以條件更新搶佔：migration 新增 `news_digests.posting_started_at:datetime null`；`WHERE id = ? AND posted_at IS NULL AND posting_started_at IS NULL` 搭配 `update_all(posting_started_at: now)`，只有實際更新到 1 筆的那個請求才發送。發送結束（成功或失敗）都清掉 `posting_started_at`。
+  - 部分成功採簡單版：維持整份重發，不記錄段數。第 N 段失敗時，`post_error` 要寫明「第 N/總段數 段起失敗（確定未送出｜結果不明，可能已送出），重推會從第 1 段重發」，括號內依 `delivery_unknown` 區分，免得重推造成重複。發送迴圈以 `StandardError` 保底：TelegramService 沒接住的例外也轉成「結果不明」寫進 `post_error`，並以 `Rails.logger.error` 記下例外類別與 backtrace，publish 不回 500（P2 r2，質詢 3）。若實測發現部分失敗常發生，再到 P6 改成接續發送（新增 `posted_segments`）。
+  - 防連點：前端按下後立即 disable（`submit-once`）。後端搶鎖**依 zhaocaimao_push_fix_spec.md P2**（質詢 2）：migration 新增 `news_digests.posting_started_at:datetime null`；以一句 SQL 搶鎖，`posting_started_at IS NULL` 或早於 `now() - NEWS_DIGEST_PUSH_STALE_SECS` 秒（過期鎖可接手並寫 warn log）時才更新，影響 1 筆才發送。`NEWS_DIGEST_PUSH_STALE_SECS` 預設 600，未驗證，由修正規格 P3 實測後定案。令牌取 `RETURNING` 回來的 DB 值；發送結束時，清鎖與寫入 `posted_at`／`post_error` 都要附「鎖還是自己那把」的條件（`posting_started_at = 令牌`），鎖已被接手就不清、不寫（質詢 1(b)）。
   - `ZHAOCAIMAO_CHAT_ID` 未設定時，publish 明確報錯「ZHAOCAIMAO_CHAT_ID 未設定」，不丟 500，也不搶佔。第一次真發之前要加進 `.env`。
 
 **驗證**：
@@ -269,7 +269,7 @@ _僅供參考，不構成投資建議_
   - `posted_at` 已有值時 POST publish：推送 service 沒有被呼叫，提示「已推送過」。
   - `posting_started_at` 已有值（另一個請求正在推送）時 POST publish：推送 service 沒有被呼叫。
   - `ZHAOCAIMAO_CHAT_ID` 未設定：明確提示，不是 500，`posting_started_at` 維持 nil。
-  - 第 2 段失敗：`post_error` 含「第 2/N 段起失敗，重推會從第 1 段重發」，`posting_started_at` 已清掉。
+  - 第 2 段失敗：`post_error` 含「第 2/N 段起失敗（確定未送出），重推會從第 1 段重發」，`posting_started_at` 已清掉。
 - show 頁出現「推送到招財貓」按鈕。
 - 實際推送：**第一次真發之前要在對話中取得使用者同意**。發送後附上 Telegram API 回傳的 `message_id`，以及頻道畫面截圖。
 

@@ -3,7 +3,7 @@
 # 招財貓新聞快報推送（watchlist-news-digest.md P5）：Markdown → Telegram HTML → 切段逐段送到招財貓頻道。
 #
 #   result = NewsDigestPublisher.new.call(digest)
-#   result.status       # :posted｜:failed｜:already_posted｜:in_progress｜:not_configured
+#   result.status       # :posted｜:failed｜:already_posted｜:in_progress｜:not_configured｜:lock_lost
 #   result.message_ids  # 成功送出的各段 message_id
 #   result.error        # 失敗原因（也寫進 digest.post_error）
 #
@@ -29,22 +29,26 @@ class NewsDigestPublisher
     WHERE d.id = o.id
       AND d.posted_at IS NULL
       AND (d.posting_started_at IS NULL OR d.posting_started_at < now() - make_interval(secs => :stale_secs))
-    RETURNING o.previous_started_at
+    RETURNING o.previous_started_at, d.posting_started_at AS token
   SQL
 
   def self.stale_secs = Integer(ENV.fetch(STALE_SECS_ENV, DEFAULT_STALE_SECS))
 
-  # 回傳 { acquired:, previous_started_at: }；previous_started_at 非 nil 表示接手了過期的鎖。
+  # 回傳 { acquired:, previous_started_at:, token: }；previous_started_at 非 nil 表示接手了過期的鎖。
+  # token 是 RETURNING 取回的「DB 實際存下的」posting_started_at（微秒精度），release 與寫入結果時用它確認鎖還是自己的。
+  # 不能用 Ruby 端的 Time 當令牌：Ruby 到奈秒、PG timestamp 到微秒，比對永遠不相等，鎖就清不掉（P2 r2 使用者附帶條件）。
   def self.claim_lock(digest_id)
     secs = stale_secs
     rows = NewsDigest.connection.select_all(NewsDigest.sanitize_sql([ CLAIM_SQL, { id: digest_id, stale_secs: secs } ]))
-    return { acquired: false, previous_started_at: nil } if rows.empty?
+    return { acquired: false, previous_started_at: nil, token: nil } if rows.empty?
 
-    previous = rows.first["previous_started_at"]
-    previous = NewsDigest.type_for_attribute(:posting_started_at).deserialize(previous) if previous
+    previous = deserialize_time(rows.first["previous_started_at"])
     log_takeover(digest_id, previous, secs) if previous
-    { acquired: true, previous_started_at: previous }
+    { acquired: true, previous_started_at: previous, token: deserialize_time(rows.first["token"]) }
   end
+
+  def self.deserialize_time(value) = value && NewsDigest.type_for_attribute(:posting_started_at).deserialize(value)
+  private_class_method :deserialize_time
 
   def self.log_takeover(digest_id, previous, secs)
     Rails.logger.warn("[NewsDigestPublisher] 接手過期的推送鎖 digest=#{digest_id} " \
@@ -62,7 +66,7 @@ class NewsDigestPublisher
   end
 
   def call(digest)
-    @claimed = false
+    @token = nil
     return result(:already_posted, error: "已推送過") if digest.posted?
 
     config_error = configuration_error
@@ -77,13 +81,18 @@ class NewsDigestPublisher
   private
 
   def claim(digest)
-    @claimed = self.class.claim_lock(digest.id)[:acquired]
+    @token = self.class.claim_lock(digest.id)[:token]
   end
 
-  def release(digest)
-    return unless @claimed
+  # 鎖還是自己那把（posting_started_at 等於令牌）的那一列；鎖過期被接手後，這個 scope 是空的。
+  def owned(digest) = NewsDigest.where(id: digest.id, posting_started_at: @token)
 
-    NewsDigest.where(id: digest.id).update_all(posting_started_at: nil)
+  # 只清自己的鎖（質詢 1(b)）：鎖已被接手時不清，避免把新持有者的鎖清掉。
+  def release(digest)
+    return unless @token
+
+    cleared = owned(digest).update_all(posting_started_at: nil)
+    Rails.logger.warn("[NewsDigestPublisher] digest=#{digest.id} 推送鎖已被其他請求接手，不清除") if cleared.zero?
     digest.reload
   end
 
@@ -91,20 +100,40 @@ class NewsDigestPublisher
     segments = NewsDigestTelegramFormat.chunks(digest.markdown)
     sent = []
     segments.each_with_index do |segment, i|
-      response = telegram.send_message_detailed(segment)
-      return fail_at(digest, i + 1, segments.size, response[:error]) unless response[:ok]
+      response = send_segment(digest, segment)
+      return fail_at(digest, i + 1, segments.size, response) unless response[:ok]
 
       sent << response[:message_id]
     end
-    NewsDigest.where(id: digest.id).update_all(posted_at: @now.call, post_error: nil)
+    return lock_lost(digest) if owned(digest).update_all(posted_at: @now.call, post_error: nil).zero?
+
     result(:posted, message_ids: sent)
   end
 
-  def fail_at(digest, index, total, error)
-    message = "第 #{index}/#{total} 段起失敗，重推會從第 1 段重發：#{error}"
-    NewsDigest.where(id: digest.id).update_all(post_error: message)
+  # 保底（質詢 3）：TelegramService 沒接住的例外也轉成失敗，記類別與 backtrace，不讓 publish 變成 500。
+  # 不知道例外發生在送出前或後 → 視為結果不明。
+  def send_segment(digest, segment)
+    telegram.send_message_detailed(segment)
+  rescue StandardError => e
+    Rails.logger.error("[NewsDigestPublisher] digest=#{digest.id} 發送時發生非預期例外 #{e.class}: #{e.message}\n" \
+                       "#{Array(e.backtrace).first(20).join("\n")}")
+    { ok: false, message_id: nil, error: "#{e.class}：#{e.message}", delivery_unknown: true }
+  end
+
+  def fail_at(digest, index, total, response)
+    outcome = response[:delivery_unknown] ? "結果不明，可能已送出" : "確定未送出"
+    message = "第 #{index}/#{total} 段起失敗（#{outcome}），重推會從第 1 段重發：#{response[:error]}"
     Rails.logger.error("[NewsDigestPublisher] digest=#{digest.id} #{message}")
+    return lock_lost(digest) if owned(digest).update_all(post_error: message).zero?
+
     result(:failed, error: message)
+  end
+
+  # 鎖過期被接手：本次結果不寫入，免得蓋掉新持有者的結果。已送出的段落無法收回（見規格已知限制）。
+  def lock_lost(digest)
+    message = "推送鎖已被其他請求接手，本次結果未寫入（已送出的段落可能與對方重複）"
+    Rails.logger.warn("[NewsDigestPublisher] digest=#{digest.id} #{message}")
+    result(:lock_lost, error: message)
   end
 
   # 未設定時回傳錯誤訊息（不搶佔、不丟 500）；設定齊全時建好 TelegramService 並回傳 nil。

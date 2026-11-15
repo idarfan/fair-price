@@ -47,7 +47,7 @@ RSpec.describe NewsDigestPublisher do
     expect(telegram).to have_received(:send_message_detailed).twice
     expect(result.status).to eq(:failed)
     digest.reload
-    expect(digest.post_error).to eq("第 2/#{total} 段起失敗，重推會從第 1 段重發：HTTP 400：Bad Request")
+    expect(digest.post_error).to eq("第 2/#{total} 段起失敗（確定未送出），重推會從第 1 段重發：HTTP 400：Bad Request")
     expect(digest.posted_at).to be_nil
     expect(digest.posting_started_at).to be_nil
   end
@@ -80,8 +80,49 @@ RSpec.describe NewsDigestPublisher do
     it "test_lock_blocks_concurrent：同一筆連搶兩次，第二次影響筆數是 0" do
       digest = digest_with(short_md)
 
-      expect(described_class.claim_lock(digest.id)).to eq(acquired: true, previous_started_at: nil)
-      expect(described_class.claim_lock(digest.id)).to eq(acquired: false, previous_started_at: nil)
+      expect(described_class.claim_lock(digest.id)).to include(acquired: true, previous_started_at: nil)
+      expect(described_class.claim_lock(digest.id)).to eq(acquired: false, previous_started_at: nil, token: nil)
+    end
+
+    it "令牌是 DB 實際存下的值（微秒）：寫入後立刻用令牌清鎖成功（P2 r2 使用者附帶條件）" do
+      digest = digest_with(short_md)
+
+      token = described_class.claim_lock(digest.id)[:token]
+
+      expect(token).to eq(digest.reload.posting_started_at)
+      expect(token.nsec % 1000).to eq(0) # 微秒精度，沒有奈秒尾數
+      expect(NewsDigest.where(id: digest.id, posting_started_at: token).update_all(posting_started_at: nil)).to eq(1)
+      expect(digest.reload.posting_started_at).to be_nil
+    end
+
+    # 質詢 1(b)：A 的鎖過期被 B 接手後，A 結束時不清 B 的鎖、也不蓋掉結果。
+    def taken_over_during_send(digest, response)
+      allow(telegram).to receive(:send_message_detailed) do
+        NewsDigest.where(id: digest.id).update_all(posting_started_at: Time.zone.local(2026, 11, 16, 21, 30, 0, 123_456))
+        response
+      end
+    end
+
+    it "A 發送途中鎖被 B 接手、A 發送成功：A 不寫 posted_at、不清 B 的鎖，回 lock_lost" do
+      digest = digest_with(short_md)
+      taken_over_during_send(digest, { ok: true, message_id: 1, error: nil })
+
+      result = publisher.call(digest)
+
+      expect(result.status).to eq(:lock_lost)
+      digest.reload
+      expect(digest.posted_at).to be_nil
+      expect(digest.posting_started_at).to eq(Time.zone.local(2026, 11, 16, 21, 30, 0, 123_456))
+    end
+
+    it "A 發送途中鎖被 B 接手、A 發送失敗：A 不寫 post_error、不清 B 的鎖" do
+      digest = digest_with(short_md)
+      taken_over_during_send(digest, { ok: false, message_id: nil, error: "HTTP 400：x", delivery_unknown: false })
+
+      expect(publisher.call(digest).status).to eq(:lock_lost)
+      digest.reload
+      expect(digest.post_error).to be_nil
+      expect(digest.posting_started_at).to eq(Time.zone.local(2026, 11, 16, 21, 30, 0, 123_456))
     end
 
     it "test_lock_takeover_when_stale：posting_started_at = now() − (stale_secs + 1) → 搶鎖成功，寫 warn log（含舊值與 stale_secs）" do
@@ -109,12 +150,41 @@ RSpec.describe NewsDigestPublisher do
       expect(digest.reload.posting_started_at).to eq(before)
     end
 
-    it "test_lock_cleared_on_exception：發送時拋出例外 → 結束後 posting_started_at 是 NULL" do
+    it "test_lock_cleared_on_exception：發送時拋出例外 → 保底轉成失敗（結果不明），記類別與 backtrace，posting_started_at 是 NULL" do
       digest = digest_with(short_md)
-      allow(telegram).to receive(:send_message_detailed).and_raise(ArgumentError, "boom")
+      allow(telegram).to receive(:send_message_detailed).and_raise(Errno::ECONNRESET, "peer reset")
+      allow(Rails.logger).to receive(:error)
 
-      expect { publisher.call(digest) }.to raise_error(ArgumentError, "boom")
+      result = publisher.call(digest)
+
+      expect(result.status).to eq(:failed)
+      digest.reload
+      expect(digest.post_error)
+        .to eq("第 1/1 段起失敗（結果不明，可能已送出），重推會從第 1 段重發：Errno::ECONNRESET：Connection reset by peer - peer reset")
+      expect(digest.posting_started_at).to be_nil
+      expect(Rails.logger).to have_received(:error)
+        .with(a_string_matching(/發送時發生非預期例外 Errno::ECONNRESET: .*peer reset\n.*news_digest_publisher_spec\.rb/m))
+    end
+
+    it "發送迴圈之外（迴圈開始前）丟出例外：例外照樣往上丟，posting_started_at 仍由 ensure 清掉" do
+      digest = digest_with(short_md)
+      allow(NewsDigestTelegramFormat).to receive(:chunks).and_raise(ArgumentError, "format boom")
+      allow(telegram).to receive(:send_message_detailed)
+
+      expect { publisher.call(digest) }.to raise_error(ArgumentError, "format boom")
+      expect(telegram).not_to have_received(:send_message_detailed)
       expect(digest.reload.posting_started_at).to be_nil
+    end
+
+    it "TelegramService 回報 delivery_unknown（讀取逾時）：post_error 標明「結果不明，可能已送出」" do
+      digest = digest_with(short_md)
+      allow(telegram).to receive(:send_message_detailed)
+        .and_return({ ok: false, message_id: nil, error: "Net::ReadTimeout：Net::ReadTimeout", delivery_unknown: true })
+
+      publisher.call(digest)
+
+      expect(digest.reload.post_error)
+        .to eq("第 1/1 段起失敗（結果不明，可能已送出），重推會從第 1 段重發：Net::ReadTimeout：Net::ReadTimeout")
     end
 
     it "未過期的鎖（另一個請求正在推送）：call 不呼叫 Telegram，提示「推送進行中」，不清掉對方的鎖" do

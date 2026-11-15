@@ -93,6 +93,8 @@ ls docs/specs 2>/dev/null | grep -i -e zhaocai -e push -e 招財
 2. `stale_secs` 從設定讀取，預設 600。**600 是推估值，未驗證**，P3 會用實測值取代。
 3. 接手過期的鎖時（原本的 `posting_started_at` 不是 NULL），寫一筆 warn log。內容要有舊的 `posting_started_at` 和 `stale_secs`。
 4. 保留現有行為：發送結束時，不論成功、失敗或非預期例外，都要清掉 `posting_started_at`。
+   - r2（質詢 1(b)，使用者裁示）：只清自己的鎖。令牌是搶鎖 SQL `RETURNING` 回來的 DB 實際值（微秒），清鎖與寫入 `posted_at`／`post_error` 都附 `posting_started_at = 令牌`；影響 0 筆表示鎖已被接手，不清、不寫，回 `lock_lost` 並寫 warn log。
+5. **已知限制**（r2 使用者裁示）：鎖過期被接手時，A 與 B 仍可能同時在發，同一份快報可能重複推送。只能靠 `NEWS_DIGEST_PUSH_STALE_SECS` 大於最長推送耗時來避免；這個值要等 P3 實測後再定，在那之前標為**未驗證**。
 
 **測試**：
 
