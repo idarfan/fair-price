@@ -259,7 +259,7 @@ _僅供參考，不構成投資建議_
 - **重複推送與連點**（2026-11-15 使用者裁示）：
   - 推送成功（`posted_at` 有值）後，show 頁不再顯示「推送到招財貓」，改顯示「已推送 MM/DD HH:MM」。後端 publish 也要拒絕執行，提示「已推送過」，不呼叫推送 service。用舊分頁或直接 POST 都不能重發。
   - 部分成功採簡單版：維持整份重發，不記錄段數。第 N 段失敗時，`post_error` 要寫明「第 N/總段數 段起失敗（確定未送出｜結果不明，可能已送出），重推會從第 1 段重發」，括號內依 `delivery_unknown` 區分，免得重推造成重複。發送迴圈以 `StandardError` 保底：TelegramService 沒接住的例外也轉成「結果不明」寫進 `post_error`，並以 `Rails.logger.error` 記下例外類別與 backtrace，publish 不回 500（P2 r2，質詢 3）。若實測發現部分失敗常發生，再到 P6 改成接續發送（新增 `posted_segments`）。
-  - 防連點：前端按下後立即 disable（`submit-once`）。後端搶鎖**依 zhaocaimao_push_fix_spec.md P2**（質詢 2）：migration 新增 `news_digests.posting_started_at:datetime null`；以一句 SQL 搶鎖，`posting_started_at IS NULL` 或早於 `now() - NEWS_DIGEST_PUSH_STALE_SECS` 秒（過期鎖可接手並寫 warn log）時才更新，影響 1 筆才發送。`NEWS_DIGEST_PUSH_STALE_SECS` 預設 600，未驗證，由修正規格 P3 實測後定案。令牌取 `RETURNING` 回來的 DB 值；發送結束時，清鎖與寫入 `posted_at`／`post_error` 都要附「鎖還是自己那把」的條件（`posting_started_at = 令牌`），鎖已被接手就不清、不寫（質詢 1(b)）。
+  - 防連點：前端按下後立即 disable（`submit-once`）。後端搶鎖**依 zhaocaimao_push_fix_spec.md P2**（質詢 2）：migration 新增 `news_digests.posting_started_at:datetime null`；以一句 SQL 搶鎖，`posting_started_at IS NULL` 或早於 `now() - NEWS_DIGEST_PUSH_STALE_SECS` 秒（過期鎖可接手並寫 warn log）時才更新，影響 1 筆才發送。`NEWS_DIGEST_PUSH_STALE_SECS` 預設 600，已由修正規格 P3 實測定案（最長推送耗時 T = 1.559 秒，`max(600, 5 × T)` = 600）。令牌取 `RETURNING` 回來的 DB 值；發送結束時，清鎖與寫入 `posted_at`／`post_error` 都要附「鎖還是自己那把」的條件（`posting_started_at = 令牌`），鎖已被接手就不清、不寫（質詢 1(b)）。
   - `ZHAOCAIMAO_CHAT_ID` 未設定時，publish 明確報錯「ZHAOCAIMAO_CHAT_ID 未設定」，不丟 500，也不搶佔。第一次真發之前要加進 `.env`。
 
 **驗證**：

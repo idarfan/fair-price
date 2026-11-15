@@ -18,6 +18,39 @@ RSpec.describe NewsDigestPublisher do
 
   def publisher = described_class.new(telegram: telegram, now: -> { now })
 
+  # zhaocaimao_push_fix_spec.md P3：推送開始與結束各記一筆 info log，耗時單位秒，用來實測決定 stale_secs。
+  describe "推送耗時 log" do
+    before { allow(Rails.logger).to receive(:info) }
+
+    it "成功：開始記段數，結束記 status=posted 與 elapsed_secs（秒，小數 3 位）" do
+      digest = digest_with(short_md)
+      allow(telegram).to receive(:send_message_detailed).and_return({ ok: true, message_id: 1, error: nil })
+
+      publisher.call(digest)
+
+      expect(Rails.logger).to have_received(:info).with("[NewsDigestPublisher] digest=#{digest.id} 推送開始 segments=1")
+      expect(Rails.logger).to have_received(:info)
+        .with(a_string_matching(/\A\[NewsDigestPublisher\] digest=#{digest.id} 推送結束 status=posted elapsed_secs=\d+\.\d{3}\z/))
+    end
+
+    it "失敗：結束 log 記 status=failed 與 elapsed_secs" do
+      digest = digest_with(short_md)
+      allow(telegram).to receive(:send_message_detailed).and_return({ ok: false, message_id: nil, error: "HTTP 400：x" })
+
+      publisher.call(digest)
+
+      expect(Rails.logger).to have_received(:info).with(a_string_matching(/推送結束 status=failed elapsed_secs=\d+\.\d{3}\z/))
+    end
+
+    it "沒搶到鎖：不記推送開始／結束（沒有發送）" do
+      digest = digest_with(short_md, posted_at: now)
+
+      publisher.call(digest)
+
+      expect(Rails.logger).not_to have_received(:info).with(a_string_including("推送開始"))
+    end
+  end
+
   it "成功：逐段送出（parse_mode HTML 由 TelegramService 負責），記 posted_at、清 post_error、清 posting_started_at" do
     digest = digest_with(long_md, post_error: "上次失敗")
     segments = NewsDigestTelegramFormat.chunks(long_md)
@@ -71,7 +104,7 @@ RSpec.describe NewsDigestPublisher do
       NewsDigest.where(id: digest.id).update_all([ "posting_started_at = now() - make_interval(secs => ?)", seconds ])
     end
 
-    it "stale_secs 預設 600（未驗證的推估值），可由 NEWS_DIGEST_PUSH_STALE_SECS 覆寫" do
+    it "stale_secs 預設 600（P3 實測 T=1.559 秒，max(600, 5×T)），可由 NEWS_DIGEST_PUSH_STALE_SECS 覆寫" do
       expect(described_class::DEFAULT_STALE_SECS).to eq(600)
       stub_const("ENV", ENV.to_h.merge("NEWS_DIGEST_PUSH_STALE_SECS" => "900"))
       expect(described_class.stale_secs).to eq(900)

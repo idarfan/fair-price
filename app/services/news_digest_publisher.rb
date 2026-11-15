@@ -16,7 +16,8 @@
 class NewsDigestPublisher
   CHAT_ID_ENV        = "ZHAOCAIMAO_CHAT_ID"
   STALE_SECS_ENV     = "NEWS_DIGEST_PUSH_STALE_SECS"
-  # 未驗證的推估值：zhaocaimao_push_fix_spec.md P3 以實測最長推送耗時 T 取代為 max(600, 5 × T)。
+  # zhaocaimao_push_fix_spec.md P3 實測（2026-11-15，3 檔真實內容 1 段，私人對話真發 3 次）：
+  # 整段耗時 1.559／1.227／1.221 秒，T = 1.559 → max(600, 5 × T) = max(600, 7.8) = 600。
   DEFAULT_STALE_SECS = 600
 
   # 一句 SQL 完成檢查＋上鎖（禁止先查再寫）。FROM 子查詢以 FOR UPDATE 取得舊值，RETURNING 才能回報接手的是哪一把舊鎖；
@@ -36,7 +37,8 @@ class NewsDigestPublisher
 
   # 回傳 { acquired:, previous_started_at:, token: }；previous_started_at 非 nil 表示接手了過期的鎖。
   # token 是 RETURNING 取回的「DB 實際存下的」posting_started_at（微秒精度），release 與寫入結果時用它確認鎖還是自己的。
-  # 不能用 Ruby 端的 Time 當令牌：Ruby 到奈秒、PG timestamp 到微秒，比對永遠不相等，鎖就清不掉（P2 r2 使用者附帶條件）。
+  # 不能拿 Ruby 端的 Time.current 當令牌：DB 存的是 SQL now()，兩者是不同的時間，比對不到、鎖就清不掉。
+  # （ActiveRecord 寫入與查詢條件兩端都會把 Time 截成微秒，精度本身不是問題；P2 r2 審查附註更正。）
   def self.claim_lock(digest_id)
     secs = stale_secs
     rows = NewsDigest.connection.select_all(NewsDigest.sanitize_sql([ CLAIM_SQL, { id: digest_id, stale_secs: secs } ]))
@@ -73,7 +75,7 @@ class NewsDigestPublisher
     return result(:not_configured, error: config_error) if config_error
     return result(:in_progress, error: "推送進行中") unless claim(digest)
 
-    send_all(digest)
+    timed(digest) { send_all(digest) }
   ensure
     release(digest)
   end
@@ -96,8 +98,20 @@ class NewsDigestPublisher
     digest.reload
   end
 
+  # 推送耗時（zhaocaimao_push_fix_spec.md P3）：實測最長耗時 T 決定 stale_secs = max(600, 5 × T)。
+  # 用 monotonic clock，不受系統時間調整影響。例外往上丟時不記結束（ensure 仍會清鎖）。
+  def timed(digest)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    outcome = yield
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    Rails.logger.info("[NewsDigestPublisher] digest=#{digest.id} 推送結束 status=#{outcome.status} " \
+                      "elapsed_secs=#{format('%.3f', elapsed)}")
+    outcome
+  end
+
   def send_all(digest)
     segments = NewsDigestTelegramFormat.chunks(digest.markdown)
+    Rails.logger.info("[NewsDigestPublisher] digest=#{digest.id} 推送開始 segments=#{segments.size}")
     sent = []
     segments.each_with_index do |segment, i|
       response = send_segment(digest, segment)
