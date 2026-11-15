@@ -4,7 +4,7 @@
 
 | 階段 | 內容 | 狀態 | 驗證證據（指令／輸出摘要） | 審查 |
 |---|---|---|---|---|
-| P0 | 偵察既有程式，填「實測紀錄」 | ⬜ | | |
+| P0 | 偵察既有程式，填「實測紀錄」 | ✅ | 實測紀錄四項＋cache store 補充已填（含路徑）。原驗證 9223 未過 → 依修補 01（改用 9222、沿用 cdp_helper、admin 清單、TelegramService 加新方法、檔案旗標）與修補 02（分支、規格入版控、`/usr/bin/curl`、P5 先補特性測試）重跑：分支 `feature/watchlist-news-digest`（自名人堂 P4.1 `4461201` 開出）；規格 commit `7331fae`；`/usr/bin/curl -s http://127.0.0.1:9222/json/version \| python3 -c …` → `P0 OK`（Chrome/157.0.8103.51）。 | |
 | P1 | Python sidecar：報價頁新聞清單 | ⬜ | | |
 | P2 | Rails 選稿＋Markdown 服務 | ⬜ | | |
 | P3 | 美股交易日曆資料表＋爬取時段判斷 | ⬜ | | |
