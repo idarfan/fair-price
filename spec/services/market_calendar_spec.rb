@@ -130,10 +130,49 @@ RSpec.describe MarketCalendar do
       expect(state_dir.join("market_calendar_stale_alert_2029")).to exist
     end
 
-    it "Telegram 發送失敗（例如沒有設定 token）也不中斷判斷，仍回 false" do
+    it "Telegram 發送失敗（例如沒有設定 token）也不中斷判斷，仍回 false；不建正式旗標，寫 .last_attempt" do
       allow(TelegramService).to receive(:new).and_raise(RuntimeError, "TELEGRAM_BOT_TOKEN is not set")
 
       expect(described_class.trading_day?(Date.new(2029, 3, 5))).to be(false)
+      expect(state_dir.join("market_calendar_stale_alert_2029")).not_to exist
+      expect(state_dir.join("market_calendar_stale_alert_2029.last_attempt")).to exist
+    end
+
+    # P3 審查質詢 1：使用者裁示 (b)＋失敗退避——成功才建正式旗標，失敗後 1 小時內不重送。
+    context "發送失敗後的退避" do
+      let(:failed_at) { Time.zone.parse("2026-11-15 14:00") }
+
+      before { allow(telegram).to receive(:send_message).and_return(false) }
+
+      it "send_message 回 false：不建正式旗標，.last_attempt 記下嘗試時刻" do
+        travel_to(failed_at) { described_class.trading_day?(Date.new(2029, 3, 5)) }
+
+        expect(state_dir.join("market_calendar_stale_alert_2029")).not_to exist
+        expect(Time.zone.parse(state_dir.join("market_calendar_stale_alert_2029.last_attempt").read)).to eq(failed_at)
+      end
+
+      it "失敗後 59 分鐘再查不重送（只記 log），61 分鐘再查會重送" do
+        allow(Rails.logger).to receive(:info)
+        travel_to(failed_at) { described_class.trading_day?(Date.new(2029, 3, 5)) }
+        travel_to(failed_at + 59.minutes) { described_class.trading_day?(Date.new(2029, 3, 5)) }
+
+        expect(telegram).to have_received(:send_message).once
+        expect(Rails.logger).to have_received(:info).with(/未滿 1 小時/)
+
+        travel_to(failed_at + 61.minutes) { described_class.trading_day?(Date.new(2029, 3, 5)) }
+        expect(telegram).to have_received(:send_message).twice
+      end
+
+      it "重送成功：建立正式旗標並刪除 .last_attempt，之後不再發送" do
+        travel_to(failed_at) { described_class.trading_day?(Date.new(2029, 3, 5)) }
+        allow(telegram).to receive(:send_message).and_return(true)
+        travel_to(failed_at + 61.minutes) { described_class.trading_day?(Date.new(2029, 3, 5)) }
+        travel_to(failed_at + 3.hours) { described_class.trading_day?(Date.new(2029, 3, 5)) }
+
+        expect(state_dir.join("market_calendar_stale_alert_2029")).to exist
+        expect(state_dir.join("market_calendar_stale_alert_2029.last_attempt")).not_to exist
+        expect(telegram).to have_received(:send_message).twice
+      end
     end
   end
 end

@@ -11,7 +11,8 @@
 #   next_crawl_window(at)   at 落在爬取時段內 → 該時段起點；否則下一個時段起點（供頁面顯示）
 #
 # 資料過期：查詢年份在 market_holidays 沒有任何資料時，記 warning 並經 TelegramService 通知 admin，
-# 每個年份最多一次（檔案旗標 tmp/state/market_calendar_stale_alert_{year}，跨程序保留；
+# 每個年份成功通知一次（發送成功才建檔案旗標 tmp/state/market_calendar_stale_alert_{year}；失敗時寫
+# .last_attempt，1 小時內不重送——P3 質詢 1 裁示）。旗標跨程序保留；
 # development 的 Rails.cache 是 memory_store，pm2 每次新程序會記不住——修補 01）。此時一律判斷為不開市。
 # 每年 12 月要人工更新 db/seeds/market_holidays.rb 的下一年度資料。
 class MarketCalendar
@@ -20,6 +21,7 @@ class MarketCalendar
   CLOSE_TIME     = "16:00"
   STATE_DIR      = Rails.root.join("tmp/state")
   SEARCH_DAYS    = 15 # next_crawl_window 往後找的天數（長假＋週末也不會超過）
+  STALE_ALERT_RETRY = 1.hour # 過期通知發送失敗後，距上次嘗試未滿這段時間不重送
 
   class << self
     def pre_open_minutes = Integer(ENV.fetch("NEWS_DIGEST_PRE_OPEN_MINUTES", "90"))
@@ -88,18 +90,45 @@ class MarketCalendar
       true
     end
 
+    # P3 審查質詢 1（使用者裁示 (b)＋退避）：發送成功才建正式旗標；失敗時寫 .last_attempt（內容為嘗試時刻），
+    # 距上次嘗試未滿 STALE_ALERT_RETRY 不重送、只記 log。
     def alert_stale_year(year)
-      flag = STATE_DIR.join("market_calendar_stale_alert_#{year}")
+      flag    = STATE_DIR.join("market_calendar_stale_alert_#{year}")
+      attempt = STATE_DIR.join("market_calendar_stale_alert_#{year}.last_attempt")
       return if flag.exist?
+      return if recently_attempted?(attempt, year)
 
       FileUtils.mkdir_p(STATE_DIR)
-      FileUtils.touch(flag)
-      TelegramService.new.send_message(
+      if send_stale_alert(year)
+        FileUtils.touch(flag)
+        FileUtils.rm_f(attempt)
+      else
+        attempt.write(Time.current.iso8601)
+      end
+    end
+
+    def recently_attempted?(attempt, year)
+      return false unless attempt.exist?
+
+      last = Time.zone.parse(attempt.read.to_s.strip)
+      return false if last.nil? || Time.current - last >= STALE_ALERT_RETRY
+
+      Rails.logger.info("[MarketCalendar] #{year} 年過期通知上次失敗於 #{last.iso8601}，未滿 1 小時，這次不重送")
+      true
+    rescue ArgumentError
+      false # 內容壞掉就當作沒有嘗試過，照常重送
+    end
+
+    def send_stale_alert(year)
+      ok = TelegramService.new.send_message(
         "⚠️ <b>美股交易日曆過期</b>\nmarket_holidays 沒有 #{year} 年資料，新聞快報一律判斷為不開市、不爬取。\n" \
         "請依 NYSE 官方頁更新 db/seeds/market_holidays.rb 後執行 bin/rails runner db/seeds/market_holidays.rb"
       )
+      Rails.logger.error("[MarketCalendar] #{year} 年過期通知發送失敗（Telegram 回傳失敗），1 小時後再試") unless ok
+      ok
     rescue StandardError => e
-      Rails.logger.error("[MarketCalendar] 過期通知失敗：#{e.class}: #{e.message}")
+      Rails.logger.error("[MarketCalendar] #{year} 年過期通知發送失敗：#{e.class}: #{e.message}，1 小時後再試")
+      false
     end
   end
 end
