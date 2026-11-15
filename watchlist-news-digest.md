@@ -5,7 +5,7 @@
 | 階段 | 內容 | 狀態 | 驗證證據（指令／輸出摘要） | 審查 |
 |---|---|---|---|---|
 | P0 | 偵察既有程式，填「實測紀錄」 | ✅ | 實測紀錄四項＋cache store 補充已填（含路徑）。原驗證 9223 未過 → 依修補 01（改用 9222、沿用 cdp_helper、admin 清單、TelegramService 加新方法、檔案旗標）與修補 02（分支、規格入版控、`/usr/bin/curl`、P5 先補特性測試）重跑：分支 `feature/watchlist-news-digest`（自名人堂 P4.1 `4461201` 開出）；規格 commit `7331fae`；`/usr/bin/curl -s http://127.0.0.1:9222/json/version \| python3 -c …` → `P0 OK`（Chrome/157.0.8103.51）。 | 異端審查官表示: VERDICT: PASS（verdict-watchlist-news-digest-P0-r1.md；附註 1：`cdp_available?` 實為 :551–557，P1 回填時更正） |
-| P1 | Python sidecar：報價頁新聞清單 | ✅ | `lib/marketwatch_scrapers/quote_news_scraper.py`（`sys.path` 引用 `cdp_helper`：`get_target` 自開分頁＋`activate_target`／`cdp_navigate`／`cdp_eval`／`close_owned_tabs`；`prepare_page` 寫死 Barchart 網址故不用）。依 stock→fund→etf 嘗試；`/search` 或標題 Page Not Found 判定該類型不存在；無時間戳卡片（實測為 dianomi 贊助廣告位）不列入、計 `skipped`。規格驗證：`--tickers TSM,UMC,SQQQ` → exit 0、14.0 秒、`P1 OK`（TSM 39／UMC 40／SQQQ 40 則，SQQQ quote_url `/fund/sqqq`）；`ZZZZQ` → `{"status":"partial","results":{"ZZZZQ":{"error":"not_found"}}}`、exit 0、8.1 秒；Chrome 分頁數執行前後皆 1。unittest 8 例 OK。timeout 回填 240（見硬規則 2）。 | |
+| P1 | Python sidecar：報價頁新聞清單 | ✅（r2 待審） | `lib/marketwatch_scrapers/quote_news_scraper.py`（`sys.path` 引用 `cdp_helper`：`get_target` 自開分頁＋`activate_target`／`cdp_navigate`／`cdp_eval`／`close_owned_tabs`；MarketWatch 不適用 `prepare_page`）。依 stock→fund→etf 嘗試；`/search` 或標題 Page Not Found 判定該類型不存在；無時間戳卡片（dianomi 贊助廣告位）不列入、計 `skipped`。r2（修補 03）：`source` 改 author→provider；頂層 status 依 A 判定；sidecar 總時限 200 秒、eval≤5 秒、navigate≤30 秒、逐檔處理。規格驗證：`--tickers TSM,UMC,SQQQ` → exit 0、`status=success`、`P1 OK`、整批 13.8 秒（TSM 4.0／UMC 3.5／SQQQ 4.6 秒；39／40／40 則；SQQQ `/fund/sqqq`）；`source` 為空（補位前）TSM 3（皆 marketwatch.com）／UMC 0／SQQQ 0，補位後皆 0；`ZZZZQ` → `{"status":"error",…,"error":"all tickers failed"}`、exit 0、7.8 秒；`TSM,ZZZZQ` → `partial`；Chrome 分頁數前後皆 1。unittest 17 例 OK（舊程式 10 例不過）。timeout 240（見硬規則 2）。 | 異端審查官表示: VERDICT: FAIL（r1：Other Sources 的 source 全空）→ 修補 03 後 r2 |
 | P2 | Rails 選稿＋Markdown 服務 | ⬜ | | |
 | P3 | 美股交易日曆資料表＋爬取時段判斷 | ⬜ | | |
 | P4 | 資料表＋隱性頁面＋入口按鈕 | ⬜ | | |
@@ -28,6 +28,12 @@
    - Rails 端呼叫模式比照 `app/services/barchart_scraper_service.rb:605–657` `run_scraper`：`["python3", 腳本, *args]`、`chdir: Rails.root`、`ScraperSlots.with_slot`、`TimedCapture.call(*cmd, timeout: 240)`（P1 實測回填：3 檔正常 14 秒、不存在代號 8 秒；最壞情況＝頁面載入但既無卡片也非「不存在」頁，每類型等滿 `CARDS_WAIT_S` 20 秒，3 檔×3 類型約 210 秒，120 秒會整批被砍、已成功的代號也一起遺失，故取 240）、stdout `JSON.parse` 後依 `status` 白名單（success／partial／error）。
    - 呼叫前用與 `BarchartScraperService#cdp_available?`（:551–557）相同的判斷：GET `http://127.0.0.1:9222/json/version`，2xx 才往下；否則不啟動 sidecar，記 log「CDP 9222 不在線」。
    - 9223 cdp-relay 已不存在，禁止重建或引用。
+   - **sidecar 自身時限**（修補 03 B；以下數值皆為**推估值，未驗證**）：
+     1. 整批總時限 200 秒（比 Rails `TimedCapture` 的 240 秒短）。用完時，目前與之後的代號標 `{"error":"time_budget_exceeded"}`，照樣輸出 JSON 並 exit 0，已抓到的代號不會因外層硬砍而遺失；`TimedCapture` 只當最後的安全網。
+     2. 每次 `cdp_eval` 的 timeout＝min(剩餘時間, 5 秒)；`cdp_navigate` 也要受限，取 min(剩餘時間, 30 秒)（`cdp_navigate` 沒有 timeout 參數，以 `asyncio.wait_for` 包住，不修改共用的 `cdp_helper.py`）。
+     3. 依清單排序逐檔處理，不得平行處理，確保時限用完時被犧牲的是排序較後的代號。
+     4. P1 驗證證據附每檔實際耗時與整批總耗時；正常情況單檔超過 40 秒時回報使用者再調整，不得自行改數字。
+     5. 結束前一律輸出 JSON 並 exit 0；只有 CDP 連不上或全部代號失敗時，才用頂層 `error` 表示（定義見 P1）。
 3. **MarketWatch 資料只能解析 DOM 取得**，禁止呼叫 MarketWatch／Dow Jones 的任何內部 API。sidecar 只關閉自己開的分頁，不可關閉使用者的 Chrome。
 4. **watchlist 直接讀 DB**，不爬 fairprice-ohmy.com 自己的頁面：`User.find_by!(email: ENV.fetch("NEWS_DIGEST_USER_EMAIL", "mr.idarfan@gmail.com")).price_alerts.order(:position, :id)`，`symbol` 去重後取前 N（包含 `active=false` 已觸發者）。
 4a. **權限**：新聞快報所有頁面與動作限 admin（沿用既有 admin 判斷方式，P4 回填實際寫法）；非 admin 一律回 404。
@@ -84,15 +90,24 @@ git add watchlist-news-digest.md && git commit -m "spec: watchlist-news-digest (
 ## P1 sidecar：報價頁新聞清單
 
 檔案：`lib/marketwatch_scrapers/quote_news_scraper.py`。以 `sys.path` 引用 `lib/barchart_scrapers/cdp_helper.py`，不得複製一份。只關自己開的分頁。
+MarketWatch 不適用 `prepare_page`（`cdp_helper.py:246` 網址寫死為 Barchart），改用 `get_target`＋`activate_target`＋`cdp_navigate`，分頁管理機制相同。（修補 03）
 
 - 輸入：`--tickers TSM,UMC,SQQQ --mode list`
 - 輸出到 stdout，只能有單一 JSON：
   ```json
-  {"status":"success",
-   "results":{"TSM":{"quote_url":"...","items":[{"title":"","url":"","ts":0,"source":"","host":""}]},
-              "XXX":{"error":"not_found"}}}
+  {"status":"success", "elapsed_s":13.8,
+   "results":{"TSM":{"quote_url":"...","items":[{"title":"","url":"","ts":0,"source":"","host":""}],"skipped":0,"elapsed_s":4.0},
+              "XXX":{"error":"not_found","elapsed_s":6.2}},
+   "error":"..."}
   ```
-- 最外層 `status`：全部代號成功為 `success`；部分代號 error 為 `partial`；CDP 連不上為 `error`。（修補 01）
+  （`error` 只在頂層 status＝error 時出現；`skipped`＝無時間戳而略過的卡片數，實測為 dianomi 贊助廣告位；`elapsed_s` 為耗時秒數，供時限驗證用。）
+- `source`：依序取 `.article__author` → `.article__provider`，兩者都去掉開頭的 `by `／`on `（不分大小寫）並 trim；兩者皆無時為空字串，由 P2 以 `host` 補位。（修補 03）
+- **頂層 `status` 定義**（修補 03 A）：
+  - 「失敗」＝代號結果帶 `error` 鍵（`not_found`、`time_budget_exceeded`、抓取例外）。抓取成功但 `items` 為空**不算失敗**。
+  - `success`：全部代號都沒有 `error`。
+  - `partial`：至少一檔成功，且至少一檔失敗。
+  - `error`：CDP 連不上，或全部代號都失敗；全部失敗時附 `"error": "all tickers failed"`。
+  - 收到 `error` 時 P2／P4／P6 的處理見各階段。
 - 每檔回傳頁面上的全部卡片（已去重），不在 sidecar 內選稿。
 
 **驗證**（一律以 P0 查到的既有寫法執行 sidecar）：
@@ -101,6 +116,8 @@ python3 lib/marketwatch_scrapers/quote_news_scraper.py --tickers TSM,UMC,SQQQ --
 python3 -c "import json;d=json.load(open('/tmp/mw.json'));assert d['status']=='success';r=d['results'];assert all(len(r[t]['items'])>=3 for t in ['TSM','UMC','SQQQ']);assert '/fund/sqqq' in r['SQQQ']['quote_url'];assert all(i['title'] and i['url'].startswith('http') and i['ts']>0 for t in r for i in r[t]['items']);print('P1 OK')"
 ```
 另外跑一個不存在的代號（例如 `ZZZZQ`），必須輸出 `error`，且 exit code 為 0。
+`python3 -m unittest lib/marketwatch_scrapers/test_quote_news_scraper.py` 全綠，至少涵蓋（修補 03）：只有 `.article__provider` 的卡片 `source` 不為空；全部代號 `not_found` → `error`；全部代號 `items` 為空 → `success`；一檔成功、一檔逾時 → `partial`；eval 卡住時在總時限內結束並把剩下的代號標 `time_budget_exceeded`。
+證據另附：每檔耗時與整批總耗時；每檔 `source` 為空的筆數（補位前）與補位後的筆數（必須為 0）。
 
 ## P2 Rails：選稿＋Markdown
 
@@ -112,6 +129,10 @@ Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整
   2. Dow Jones 網域的文章按時間新到舊排在前面，接著是其他來源按時間新到舊。取前 `per` 篇。
   3. 不足 `per` 篇就照實列出，不補舊聞。0 篇時顯示「近期無相關新聞」。
 - 時間顯示一律轉成台北時間，格式 `MM/DD HH:MM`。
+- **來源補位**（修補 03 C）：sidecar 回傳的 `source` 為空時，用 `host` 補上並去掉開頭的 `www.`（例 `www.tipranks.com` → `tipranks.com`）。
+- **sidecar 頂層 status 的處理**（修補 03 A）：
+  - `error`：不產生快報，也不寫入 `news_digests`；把錯誤原因回傳給呼叫端（P4 顯示、P6 記 log）。
+  - `partial`：照常產生快報。失敗的代號依 `error` 類型顯示：`time_budget_exceeded` →「⚠️ 逾時未取得」，其他 →「⚠️ 抓取失敗」。
 - 「現在」一律由參數注入（預設 `Time.current`），以便測試使用固定時間。
 - **Markdown 格式**（固定）：
   ```
@@ -181,6 +202,7 @@ Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整
   - create：「立即產生」，呼叫 P2 service。執行時要顯示 loading，避免重複送出。
     - 不在爬取時段時，按鈕改為 disabled，並顯示「非爬取時段，下次可爬取：{美東時間}／{台北時間}」。後端也要擋，不能只靠前端。
     - 同一交易日已有快報時，改為顯示「查看今日快報」。
+    - sidecar 頂層 status＝`error` 時不產生快報，在頁面上顯示錯誤原因（修補 03 A）。
 - **入口**：`/watchlist` 頁首加一顆小按鈕「📰 新聞快報」，連到 index。**不加 sidebar 項目。**
 
 **驗證**：
@@ -216,6 +238,7 @@ Service：`app/services/news_digest_service.rb`。名稱可依既有慣例調整
   1. `MarketCalendar.crawl_allowed?` 為 false → log「非爬取時段，略過」，exit 0，**不得啟動 sidecar**。時段起點即開盤前 `PRE_OPEN_MINUTES`（預設 90 分鐘，也就是 08:00 ET）。
   2. 該 `trading_date` 已有快報 → log「今日已產生，略過」，exit 0（冪等）。
   3. 產生快報並推送。成功時 log「推送成功 message_id=…」；推送失敗時 exit 1。
+     sidecar 頂層 status＝`error` 時，記 log（含錯誤原因）並 exit 1，不寫入 `news_digests`。該交易日因為沒有快報，下一次 15 分鐘觸發在爬取時段內會自然重試，不另寫重試邏輯。（修補 03 A）
 - pm2 cron 用台北時間觸發，每 15 分鐘一次，只跑 20:00–22:59（`*/15 20-22 * * *`）。是否真的執行，交給上面的美東時間判斷決定。
   - 美東 08:00 換算台北時間：冬令 21:00，夏令 20:00。兩者都在使用者電腦開機時段（約 12:00–23:00）內。
   - 若目標時刻電腦未開機，之後的觸發只要仍在爬取時段內就會補跑。因為有冬令／夏令落差，cron 範圍要涵蓋到 22:59。
