@@ -34,6 +34,7 @@ const REGISTRY: Record<string, Loader> = {
   "price-in-tour": () => import("../behaviors/priceInTour"),
   "price-in-ticker": () => import("../behaviors/priceInTicker"),
   "alert-list": () => import("../behaviors/alertList"),
+  "submit-once": () => import("../behaviors/submitOnce"),
   "app-switcher": () => import("../behaviors/appSwitcher"),
   "bull-call-spreads": () => import("../behaviors/bullCallSpreads"),
   "bull-call-tooltips": () => import("../behaviors/bullCallTooltips"),

@@ -120,7 +120,14 @@ Rails.application.routes.draw do
 
   # Watchlist / Price Alerts
   resources :watchlist_alerts, path: :watchlist, controller: :stock_alerts, except: [ :show ] do
-    collection { patch :reorder }
+    collection do
+      patch :reorder
+      # 招財貓新聞快報（watchlist-news-digest.md P4）：隱性掛載，唯一入口是 /watchlist 頁首按鈕，不進 sidebar。
+      # publish 的 action 在 P5 實作，P4 先只加路由。
+      resources :news_digests, only: [ :index, :show, :create ] do
+        member { post :publish }
+      end
+    end
     member do
       patch :toggle
       patch :toggle_condition

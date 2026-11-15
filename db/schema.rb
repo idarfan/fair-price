@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_15_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_11_15_130000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -418,6 +418,19 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_15_120000) do
     t.string "strikes_filter", default: "show_all", null: false
     t.string "volume_oi_filter", default: "open_interest", null: false
     t.index ["symbol", "snapshot_date", "expiration", "strikes_filter", "volume_oi_filter"], name: "idx_max_pain_snapshots_filter_unique", unique: true
+  end
+
+  create_table "news_digests", force: :cascade do |t|
+    t.date "trading_date", null: false
+    t.text "markdown", null: false
+    t.jsonb "tickers", default: [], null: false
+    t.datetime "generated_at", null: false
+    t.datetime "posted_at"
+    t.text "post_error"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["generated_at"], name: "index_news_digests_on_generated_at"
+    t.index ["trading_date"], name: "index_news_digests_on_trading_date", unique: true
   end
 
   create_table "option_snapshots", force: :cascade do |t|

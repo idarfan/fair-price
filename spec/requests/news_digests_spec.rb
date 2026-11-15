@@ -1,0 +1,174 @@
+# frozen_string_literal: true
+
+require "rails_helper"
+
+# watchlist-news-digest.md P4（硬規則 6：request spec 必交，涵蓋 route → controller → service）。
+# sidecar 只 stub 最底層的 MarketwatchQuoteNewsFetcher#call，NewsDigestService 照真的跑。
+RSpec.describe "招財貓新聞快報 /watchlist/news_digests", type: :request do
+  let(:admin_email) { "digest-admin@example.com" }
+  let(:admin) do
+    create(:user, email: admin_email, admin: true, status: :enabled, totp_enabled: true,
+                  totp_secret: AuthHelpers::DEFAULT_TOTP_SECRET)
+  end
+  let(:fetched) do
+    { "status" => "success", "results" => {
+      "TSM" => { "quote_url" => "https://www.marketwatch.com/investing/stock/tsm", "skipped" => 0,
+                 "items" => [ { "title" => "TSMC Approves Up to $1 Billion Investment Plan", "url" => "https://www.wsj.com/x",
+                                "ts" => (Time.current.to_f * 1000).to_i, "source" => "THE WALL STREET JOURNAL", "host" => "wsj.com" } ] }
+    } }
+  end
+
+  def sign_in_admin = sign_in_and_pass_totp!(user: admin)
+
+  before do
+    stub_const("ENV", ENV.to_h.merge("NEWS_DIGEST_USER_EMAIL" => admin_email))
+    create(:price_alert, user: admin, symbol: "TSM")
+  end
+
+  describe "/watchlist 頁首入口（隱性掛載）" do
+    it "admin：頁首有「📰 新聞快報」，連到 /watchlist/news_digests", :skip_auto_auth do
+      sign_in_and_pass_totp!(user: admin)
+      get "/watchlist"
+
+      link = Nokogiri::HTML(response.body).at_css("a[data-news-digest-entry]")
+      expect(link.text).to eq("📰 新聞快報")
+      expect(link["href"]).to eq("/watchlist/news_digests")
+    end
+
+    it "非 admin：看不到入口（點了也只會 404）" do
+      get "/watchlist"
+
+      expect(response).to have_http_status(:ok)
+      expect(Nokogiri::HTML(response.body).at_css("a[data-news-digest-entry]")).to be_nil
+    end
+  end
+
+  describe "權限" do
+    it "未登入：被擋（不回 200）", :skip_auto_auth do
+      get "/watchlist/news_digests"
+
+      expect(response).not_to have_http_status(:ok)
+      expect(response.body).not_to include("新聞快報")
+    end
+
+    it "非 admin 登入：index、show、create 都回 404，且不呼叫 service" do
+      digest = NewsDigest.create!(trading_date: Date.new(2026, 11, 12), markdown: "# x", tickers: [ "TSM" ], generated_at: Time.current)
+      expect(NewsDigestService).not_to receive(:new)
+
+      get "/watchlist/news_digests"
+      expect(response).to have_http_status(:not_found)
+      get "/watchlist/news_digests/#{digest.id}"
+      expect(response).to have_http_status(:not_found)
+      post "/watchlist/news_digests"
+      expect(response).to have_http_status(:not_found)
+    end
+  end
+
+  describe "admin", :skip_auto_auth do
+    before { sign_in_admin }
+
+    describe "GET index" do
+      it "回 200；爬取時段內顯示可送出的「立即產生」（送出後鎖住）" do
+        allow(MarketCalendar).to receive(:crawl_allowed?).and_return(true)
+        get "/watchlist/news_digests"
+
+        expect(response).to have_http_status(:ok)
+        page = Nokogiri::HTML(response.body)
+        form = page.at_css('form[action="/watchlist/news_digests"][data-behavior="submit-once"]')
+        expect(form).to be_present
+        expect(form.at_css("button[data-news-digest-generate]")["disabled"]).to be_nil
+      end
+
+      it "非爬取時段：按鈕 disabled，顯示下次可爬取的美東／台北時間" do
+        allow(MarketCalendar).to receive_messages(crawl_allowed?: false,
+                                                  next_crawl_window: Time.find_zone!("America/New_York").local(2026, 11, 30, 8, 0))
+        get "/watchlist/news_digests"
+
+        page = Nokogiri::HTML(response.body)
+        expect(page.at_css("button[data-news-digest-generate]")["disabled"]).to be_present
+        expect(page.at_css("[data-news-digest-next-window]").text)
+          .to eq("非爬取時段，下次可爬取：11/30 08:00 美東／11/30 21:00 台北")
+      end
+
+      it "今日已有快報：顯示「查看今日快報」" do
+        today = NewsDigest.create!(trading_date: NewsDigest.current_trading_date, markdown: "# x", tickers: [ "TSM" ],
+                                   generated_at: Time.current)
+        get "/watchlist/news_digests"
+
+        link = Nokogiri::HTML(response.body).at_css("a[data-news-digest-today]")
+        expect(link.text).to eq("查看今日快報")
+        expect(link["href"]).to eq("/watchlist/news_digests/#{today.id}")
+      end
+    end
+
+    describe "GET show" do
+      it "回 200，渲染 Markdown；標題裡的 HTML 會被 sanitizer 移除" do
+        digest = NewsDigest.create!(trading_date: Date.new(2026, 11, 12), tickers: [ "TSM" ], generated_at: Time.current,
+                                    markdown: "# 🐱 招財貓新聞快報\n\n## TSM\n\n1. **[Evil <script>alert(1)</script> title](https://www.wsj.com/x)**\n   - WSJ｜11/11 13:29\n")
+        get "/watchlist/news_digests/#{digest.id}"
+
+        expect(response).to have_http_status(:ok)
+        body = Nokogiri::HTML(response.body).at_css("[data-news-digest-body]")
+        expect(body.at_css("h2").text).to eq("TSM")
+        expect(body.to_html).not_to include("<script")
+        link = body.at_css("a")
+        expect(link["href"]).to eq("https://www.wsj.com/x")
+        expect(link["rel"]).to eq("noopener noreferrer")
+      end
+    end
+
+    describe "POST create" do
+      before { allow(MarketCalendar).to receive(:crawl_allowed?).and_return(true) }
+
+      it "爬取時段內、CDP 在線：呼叫 service（sidecar stub）、寫入 news_digests 並導向 show" do
+        allow_any_instance_of(NewsDigestsController).to receive(:cdp_online?).and_return(true)
+        expect_any_instance_of(MarketwatchQuoteNewsFetcher).to receive(:call).with([ "TSM" ]).and_return(fetched)
+
+        expect { post "/watchlist/news_digests" }.to change(NewsDigest, :count).by(1)
+
+        digest = NewsDigest.last
+        expect(response).to redirect_to("/watchlist/news_digests/#{digest.id}")
+        expect(digest.trading_date).to eq(NewsDigest.current_trading_date)
+        expect(digest.tickers).to eq([ "TSM" ])
+        expect(digest.markdown).to include("## TSM", "TSMC Approves Up to $1 Billion Investment Plan")
+      end
+
+      it "非爬取時段：不呼叫 service，導回 index 並提示" do
+        allow(MarketCalendar).to receive(:crawl_allowed?).and_return(false)
+        expect(NewsDigestService).not_to receive(:new)
+
+        expect { post "/watchlist/news_digests" }.not_to change(NewsDigest, :count)
+        expect(response).to redirect_to("/watchlist/news_digests")
+        expect(flash[:alert]).to start_with("非爬取時段")
+      end
+
+      it "CDP 9222 不在線（CdpPrecheckable）：直接擋下、不呼叫 service，顯示「CDP 9222 不在線」" do
+        allow_any_instance_of(NewsDigestsController).to receive(:cdp_online?).and_return(false)
+        expect(NewsDigestService).not_to receive(:new)
+
+        expect { post "/watchlist/news_digests" }.not_to change(NewsDigest, :count)
+        expect(response).to redirect_to("/watchlist/news_digests")
+        expect(flash[:alert]).to include("CDP 9222 不在線")
+      end
+
+      it "今日已有快報：不呼叫 service，導向該份" do
+        today = NewsDigest.create!(trading_date: NewsDigest.current_trading_date, markdown: "# x", tickers: [ "TSM" ],
+                                   generated_at: Time.current)
+        expect(NewsDigestService).not_to receive(:new)
+
+        post "/watchlist/news_digests"
+        expect(response).to redirect_to("/watchlist/news_digests/#{today.id}")
+      end
+
+      it "sidecar 回 error（修補 03 A）：不寫入，導回 index 並顯示原因" do
+        allow_any_instance_of(NewsDigestsController).to receive(:cdp_online?).and_return(true)
+        allow_any_instance_of(MarketwatchQuoteNewsFetcher).to receive(:call)
+          .and_return("status" => "error", "error" => "all tickers failed", "results" => {})
+
+        expect { post "/watchlist/news_digests" }.not_to change(NewsDigest, :count)
+        expect(response).to redirect_to("/watchlist/news_digests")
+        expect(flash[:alert]).to eq("未產生快報：all tickers failed")
+      end
+    end
+  end
+end
