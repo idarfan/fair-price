@@ -250,13 +250,26 @@ _僅供參考，不構成投資建議_
   - `>` 開頭 → `<i>`
   - `_文字_`（整行）→ `<i>`
   - `   - ` 子項 → `    • `
-- 每段 ≤ 3900 字，超過就以段落為單位切分送出。`disable_web_page_preview: true`。
+- 每段 ≤ 3900 字。`disable_web_page_preview: true`。訊息切段單位依序退回（zhaocaimao_push_fix_spec.md P1）：
+  1. 代號區塊（代號標題＋其下全部新聞，含中間空行）整塊不超過上限 → 一則
+  2. 區塊超過上限 → 在區塊內按段落切；第一則必含代號標題
+  3. 單一段落仍超過上限 → 按行切
+  任何一則訊息不得只含代號標題而無內容
 - 成功時記錄 `posted_at`；失敗時記錄 `post_error`，頁面上要顯示失敗原因。
+- **重複推送與連點**（2026-11-15 使用者裁示）：
+  - 推送成功（`posted_at` 有值）後，show 頁不再顯示「推送到招財貓」，改顯示「已推送 MM/DD HH:MM」。後端 publish 也要拒絕執行，提示「已推送過」，不呼叫推送 service。用舊分頁或直接 POST 都不能重發。
+  - 部分成功採簡單版：維持整份重發，不記錄段數。第 N 段失敗時，`post_error` 要寫明「第 N/總段數 段起失敗，重推會從第 1 段重發」。若實測發現部分失敗常發生，再到 P6 改成接續發送（新增 `posted_segments`）。
+  - 防連點：前端按下後立即 disable（`submit-once`）。後端以條件更新搶佔：migration 新增 `news_digests.posting_started_at:datetime null`；`WHERE id = ? AND posted_at IS NULL AND posting_started_at IS NULL` 搭配 `update_all(posting_started_at: now)`，只有實際更新到 1 筆的那個請求才發送。發送結束（成功或失敗）都清掉 `posting_started_at`。
+  - `ZHAOCAIMAO_CHAT_ID` 未設定時，publish 明確報錯「ZHAOCAIMAO_CHAT_ID 未設定」，不丟 500，也不搶佔。第一次真發之前要加進 `.env`。
 
 **驗證**：
 - rspec：轉換結果與 fixture 一致（含 `&<>` escape、超長切段）。fixture 以 P2 空行版為準，並含標題 `Nvidia [NVDA] beats (again)`：轉成 Telegram HTML 後 `<a>` 的文字逐字等於原標題（修補 04）。
 - `spec/services/telegram_service_spec.rb` 目前不存在。改動 TelegramService 之前，先替現有 `send_message` 補特性測試（成功回 true、HTTP 失敗回 false、`parse_mode: "HTML"`、使用 `chat_id:` 覆寫），在**未改動的程式碼**上跑綠並 commit；之後新增 `send_message_detailed`，同一支測試檔要全綠，並涵蓋新方法的成功／失敗。（修補 01、02）
 - **request spec**（必交）：POST publish 會呼叫推送 service（stub Telegram）並寫入 `posted_at`；推送失敗時寫入 `post_error`，show 頁顯示失敗原因。
+  - `posted_at` 已有值時 POST publish：推送 service 沒有被呼叫，提示「已推送過」。
+  - `posting_started_at` 已有值（另一個請求正在推送）時 POST publish：推送 service 沒有被呼叫。
+  - `ZHAOCAIMAO_CHAT_ID` 未設定：明確提示，不是 500，`posting_started_at` 維持 nil。
+  - 第 2 段失敗：`post_error` 含「第 2/N 段起失敗，重推會從第 1 段重發」，`posting_started_at` 已清掉。
 - show 頁出現「推送到招財貓」按鈕。
 - 實際推送：**第一次真發之前要在對話中取得使用者同意**。發送後附上 Telegram API 回傳的 `message_id`，以及頻道畫面截圖。
 

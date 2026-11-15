@@ -117,6 +117,76 @@ RSpec.describe "招財貓新聞快報 /watchlist/news_digests", type: :request d
       end
     end
 
+    describe "POST publish（P5）" do
+      let(:tg_url) { "https://api.telegram.org/bot1:T/sendMessage" }
+      let(:digest) do
+        NewsDigest.create!(trading_date: Date.new(2026, 11, 16), tickers: [ "TSM" ], generated_at: Time.current,
+                           markdown: file_fixture("news_digest/digest.md").read)
+      end
+
+      before { stub_const("ENV", ENV.to_h.merge("NEWS_DIGEST_USER_EMAIL" => admin_email, "ZHAOCAIMAO_CHAT_ID" => "@zhaocaimao", "TELEGRAM_BOT_TOKEN" => "1:T")) }
+
+      it "未推送：show 頁有「推送到招財貓」（submit-once）；POST 後送出 Telegram、寫入 posted_at，show 改顯示「已推送」" do
+        stub_request(:post, tg_url).to_return(status: 200, body: { ok: true, result: { message_id: 5 } }.to_json)
+        get "/watchlist/news_digests/#{digest.id}"
+        form = Nokogiri::HTML(response.body).at_css(%(form[action="/watchlist/news_digests/#{digest.id}/publish"][data-behavior="submit-once"]))
+        expect(form.at_css("button[data-news-digest-publish]").text).to eq("推送到招財貓")
+
+        post "/watchlist/news_digests/#{digest.id}/publish"
+
+        expect(response).to redirect_to("/watchlist/news_digests/#{digest.id}")
+        expect(flash[:notice]).to eq("已推送到招財貓（1 段）")
+        expect(WebMock).to have_requested(:post, tg_url).with(body: hash_including("chat_id" => "@zhaocaimao")).once
+        expect(digest.reload.posted_at).to be_present
+        follow_redirect!
+        page = Nokogiri::HTML(response.body)
+        expect(page.at_css("button[data-news-digest-publish]")).to be_nil
+        expect(page.at_css("[data-news-digest-posted]").text).to start_with("已推送 ")
+      end
+
+      it "posted_at 已有值（舊分頁或直接 POST）：不呼叫 Telegram，提示「已推送過」" do
+        digest.update!(posted_at: 1.hour.ago)
+
+        post "/watchlist/news_digests/#{digest.id}/publish"
+
+        expect(WebMock).not_to have_requested(:post, %r{api\.telegram\.org})
+        expect(flash[:alert]).to eq("未推送：已推送過")
+      end
+
+      it "另一個請求正在推送（posting_started_at 有值）：不呼叫 Telegram" do
+        digest.update!(posting_started_at: 3.seconds.ago)
+
+        post "/watchlist/news_digests/#{digest.id}/publish"
+
+        expect(WebMock).not_to have_requested(:post, %r{api\.telegram\.org})
+        expect(flash[:alert]).to eq("未推送：推送進行中")
+      end
+
+      it "ZHAOCAIMAO_CHAT_ID 未設定：明確提示（不是 500），不搶佔、不呼叫 Telegram" do
+        stub_const("ENV", ENV.to_h.merge("ZHAOCAIMAO_CHAT_ID" => ""))
+
+        post "/watchlist/news_digests/#{digest.id}/publish"
+
+        expect(response).to redirect_to("/watchlist/news_digests/#{digest.id}")
+        expect(flash[:alert]).to eq("未推送：ZHAOCAIMAO_CHAT_ID 未設定，無法推送到招財貓頻道")
+        expect(digest.reload.posting_started_at).to be_nil
+        expect(WebMock).not_to have_requested(:post, %r{api\.telegram\.org})
+      end
+
+      it "推送失敗：寫入 post_error，show 頁顯示失敗原因，按鈕仍在（可重推）" do
+        stub_request(:post, tg_url).to_return(status: 400, body: { ok: false, description: "Bad Request: chat not found" }.to_json)
+
+        post "/watchlist/news_digests/#{digest.id}/publish"
+        follow_redirect!
+
+        page = Nokogiri::HTML(response.body)
+        expect(page.at_css("[data-news-digest-post-error]").text)
+          .to eq("推送失敗原因：第 1/1 段起失敗，重推會從第 1 段重發：HTTP 400：Bad Request: chat not found")
+        expect(page.at_css("button[data-news-digest-publish]")).to be_present
+        expect(digest.reload.posted_at).to be_nil
+      end
+    end
+
     describe "POST create" do
       before { allow(MarketCalendar).to receive(:crawl_allowed?).and_return(true) }
 

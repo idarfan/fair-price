@@ -64,4 +64,49 @@ RSpec.describe TelegramService do
       expect(described_class.new.send_message("x")).to be(false)
     end
   end
+
+  describe "#send_message_detailed（P5 新增）" do
+    it "成功：回傳 ok true 與 message_id；parse_mode HTML、預設關閉連結預覽" do
+      stub_request(:post, endpoint).to_return(status: 200, body: { ok: true, result: { message_id: 42 } }.to_json)
+
+      result = described_class.new(chat_id: "@zhaocaimao").send_message_detailed("<b>hi</b>")
+
+      expect(result).to eq(ok: true, message_id: 42, error: nil)
+      expect(WebMock).to have_requested(:post, endpoint)
+        .with(body: { chat_id: "@zhaocaimao", text: "<b>hi</b>", parse_mode: "HTML",
+                      disable_web_page_preview: true }.to_json).once
+    end
+
+    it "disable_web_page_preview: false 可覆寫" do
+      stub_request(:post, endpoint).to_return(status: 200, body: { ok: true, result: { message_id: 1 } }.to_json)
+
+      described_class.new.send_message_detailed("x", disable_web_page_preview: false)
+
+      expect(WebMock).to have_requested(:post, endpoint).with(body: hash_including("disable_web_page_preview" => false))
+    end
+
+    it "HTTP 失敗：ok false，error 帶 Telegram 的 description 與狀態碼" do
+      stub_request(:post, endpoint)
+        .to_return(status: 400, body: { ok: false, description: "Bad Request: can't parse entities" }.to_json)
+
+      result = described_class.new.send_message_detailed("x")
+
+      expect(result).to eq(ok: false, message_id: nil, error: "HTTP 400：Bad Request: can't parse entities")
+    end
+
+    it "回應不是 JSON：ok false，error 帶狀態碼" do
+      stub_request(:post, endpoint).to_return(status: 502, body: "<html>Bad Gateway</html>")
+
+      expect(described_class.new.send_message_detailed("x")).to eq(ok: false, message_id: nil, error: "HTTP 502")
+    end
+
+    it "逾時：ok false，error 帶例外類別" do
+      stub_request(:post, endpoint).to_raise(Net::ReadTimeout)
+
+      result = described_class.new.send_message_detailed("x")
+
+      expect(result[:ok]).to be(false)
+      expect(result[:error]).to start_with("Net::ReadTimeout")
+    end
+  end
 end

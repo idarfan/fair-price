@@ -40,6 +40,17 @@ class NewsDigestsController < ApplicationController
     generate
   end
 
+  # 「推送到招財貓」（P5）：已推送／正在推送／未設定頻道都由 NewsDigestPublisher 擋下，不呼叫 Telegram。
+  def publish
+    digest = NewsDigest.find(params[:id])
+    result = NewsDigestPublisher.new.call(digest)
+    if result.posted?
+      redirect_to news_digest_path(digest), notice: "已推送到招財貓（#{result.message_ids.size} 段）"
+    else
+      redirect_to news_digest_path(digest), alert: "未推送：#{result.error}"
+    end
+  end
+
   private
 
   def generate
