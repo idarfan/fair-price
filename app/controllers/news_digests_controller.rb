@@ -7,7 +7,8 @@
 #   2. 今日（美東交易日）已有快報 → 導向該份
 #   3. CDP 9222 不在線（CdpPrecheckable，修補 04）→ 不呼叫 service
 #   4. service 回 error（修補 03 A）→ 不寫入，顯示原因
-# 全部通過才寫入 news_digests 並導向 show。
+# 全部通過才寫入 news_digests 並導向 show。寫入用 NewsDigest.create_or_fetch_today!：
+# 另一個請求在 service 執行期間先寫入時，導向那一份（不是 500）。
 class NewsDigestsController < ApplicationController
   include CdpPrecheckable
 
@@ -45,12 +46,10 @@ class NewsDigestsController < ApplicationController
     result = NewsDigestService.new.call
     return redirect_to(news_digests_path, alert: "未產生快報：#{result.error.presence || '未知錯誤'}") if result.error?
 
-    digest = NewsDigest.create!(trading_date: NewsDigest.current_trading_date, markdown: result.markdown,
-                                tickers: result.tickers, generated_at: Time.current)
-    redirect_to news_digest_path(digest), notice: "已產生今日快報"
-  rescue ActiveRecord::RecordNotUnique
-    # 同時按兩次：另一個請求已寫入今日快報
-    redirect_to news_digest_path(NewsDigest.for_today), notice: "今日快報已產生"
+    # 兩個請求都通過 for_today 檢查、各自跑完 service 時，後寫入的那個會拿到先寫入的那份（P4 r1 質詢 1）
+    outcome = NewsDigest.create_or_fetch_today!({ markdown: result.markdown, tickers: result.tickers,
+                                                  generated_at: Time.current })
+    redirect_to news_digest_path(outcome.digest), notice: outcome.created ? "已產生今日快報" : "今日快報已產生"
   end
 
   def not_crawlable_message

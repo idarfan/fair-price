@@ -169,6 +169,39 @@ RSpec.describe "招財貓新聞快報 /watchlist/news_digests", type: :request d
         expect(response).to redirect_to("/watchlist/news_digests")
         expect(flash[:alert]).to eq("未產生快報：all tickers failed")
       end
+
+      # 兩個請求撞在一起（P4 r1 質詢 1）：另一個請求在本請求跑 service 的這 ~20 秒內先寫入了今日快報
+      def write_today_during_service
+        allow_any_instance_of(NewsDigestsController).to receive(:cdp_online?).and_return(true)
+        allow_any_instance_of(MarketwatchQuoteNewsFetcher).to receive(:call) do
+          NewsDigest.create!(trading_date: NewsDigest.current_trading_date, markdown: "# 另一個請求",
+                             tickers: [ "TSM" ], generated_at: Time.current)
+          fetched
+        end
+      end
+
+      it "撞在一起：service 執行期間對方先寫入（RecordInvalid 分支）→ 導向今日快報，不是 500，仍只有 1 筆" do
+        write_today_during_service
+
+        post "/watchlist/news_digests"
+
+        today = NewsDigest.for_today
+        expect(response).to redirect_to("/watchlist/news_digests/#{today.id}")
+        expect(flash[:notice]).to eq("今日快報已產生")
+        expect(NewsDigest.count).to eq(1)
+        expect(today.markdown).to eq("# 另一個請求")
+      end
+
+      it "撞在一起：驗證之後、INSERT 之前對方寫入（RecordNotUnique 分支）→ 導向今日快報，仍只有 1 筆" do
+        allow_any_instance_of(ActiveRecord::Validations::UniquenessValidator).to receive(:validate_each)
+        write_today_during_service
+
+        post "/watchlist/news_digests"
+
+        expect(response).to redirect_to("/watchlist/news_digests/#{NewsDigest.for_today.id}")
+        expect(flash[:notice]).to eq("今日快報已產生")
+        expect(NewsDigest.count).to eq(1)
+      end
     end
   end
 end
