@@ -189,6 +189,7 @@ _僅供參考，不構成投資建議_
   - `crawl_allowed?(at = Time.current)`：交易日，而且時間落在 `[開盤 − PRE_OPEN_MINUTES, 收盤)` 之間。`PRE_OPEN_MINUTES` 預設 90，可用 ENV `NEWS_DIGEST_PRE_OPEN_MINUTES` 覆寫。
   - `next_crawl_window(at)`：下一個可爬取的起始時刻，供頁面顯示用。
   - **資料過期警示**：查詢日期所在年份在表中沒有任何資料時，記 log warning，並經由既有 Telegram service 通知 admin，每個年份最多通知一次。用檔案旗標 `tmp/state/market_calendar_stale_alert_{year}` 記錄（存在即視為已通知；目錄不存在時自動建立）。不用 `Rails.cache`（development 是 memory_store，跨程序不保留）。此時一律判斷為不開市，寧可不爬。
+    - **旗標建立時機與失敗退避**（P3 審查質詢 1，使用者裁示 (b)＋退避，2026-11-15）：**發送成功才建立**正式旗標 `market_calendar_stale_alert_{year}`。發送失敗（`send_message` 回 false，或 `TelegramService.new` 拋例外，例如沒有 `TELEGRAM_BOT_TOKEN`）時，寫入 `tmp/state/market_calendar_stale_alert_{year}.last_attempt`（內容為嘗試時刻），距上次嘗試未滿 1 小時不重送、只記 log；滿 1 小時才再試。成功時建立正式旗標並刪除 `.last_attempt`。無論成敗，判斷結果一律為不開市。
 - 每年 12 月要人工更新下一年度的 seed。在本規格與 seed 檔頂端註明這一點。
 
 **驗證**：`bundle exec rspec spec/services/market_calendar_spec.rb` 全綠，至少涵蓋：
@@ -202,6 +203,7 @@ _僅供參考，不構成投資建議_
 - `crawl_allowed?`：2026-11-26 08:30 ET → false（休市日）
 - 查詢 2029 年任一日 → false，並觸發過期警示
 - 連續兩次查詢 2029 年，Telegram stub 只被呼叫 1 次（修補 01）
+- 發送失敗時不建正式旗標、寫 `.last_attempt`；失敗後 59 分鐘再查不重送，61 分鐘再查會重送；重送成功後建立正式旗標並刪除 `.last_attempt`（P3 質詢 1 裁示）
 
 `bin/rails runner 'p MarketHoliday.count'` 輸出 34（closed 29＋early_close 5）。
 
