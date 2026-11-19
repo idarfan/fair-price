@@ -22,24 +22,67 @@ RSpec.describe NewsDigestPublisher do
   describe "推送耗時 log" do
     before { allow(Rails.logger).to receive(:info) }
 
-    it "成功：開始記段數，結束記 status=posted 與 elapsed_secs（秒，小數 3 位）" do
+    it "成功：開始記段數，結束記 status=posted、elapsed_secs（秒，小數 3 位）與 message_ids" do
       digest = digest_with(short_md)
-      allow(telegram).to receive(:send_message_detailed).and_return({ ok: true, message_id: 1, error: nil })
+      allow(telegram).to receive(:send_message_detailed).and_return({ ok: true, message_id: 2705, error: nil })
 
       publisher.call(digest)
 
       expect(Rails.logger).to have_received(:info).with("[NewsDigestPublisher] digest=#{digest.id} 推送開始 segments=1")
-      expect(Rails.logger).to have_received(:info)
-        .with(a_string_matching(/\A\[NewsDigestPublisher\] digest=#{digest.id} 推送結束 status=posted elapsed_secs=\d+\.\d{3}\z/))
+      expect(Rails.logger).to have_received(:info).with(
+        a_string_matching(/\A\[NewsDigestPublisher\] digest=#{digest.id} 推送結束 status=posted elapsed_secs=\d+\.\d{3} message_ids=\[2705\]\z/)
+      )
     end
 
-    it "失敗：結束 log 記 status=failed 與 elapsed_secs" do
+    # watchlist-news-digest P5 r1 問題 1(a)，使用者附帶條件：log 只印 message_ids，不印 chat_id 與訊息內容。
+    it "log 不含 chat_id 與訊息內容" do
+      digest = digest_with(short_md)
+      segment = NewsDigestTelegramFormat.chunks(short_md).first
+      allow(telegram).to receive(:send_message_detailed).and_return({ ok: true, message_id: 2705, error: nil })
+
+      stub_const("ENV", ENV.to_h.merge("ZHAOCAIMAO_CHAT_ID" => "-1009999999999"))
+
+      publisher.call(digest)
+
+      expect(Rails.logger).not_to have_received(:info).with(a_string_including("-1009999999999"))
+      expect(Rails.logger).not_to have_received(:info).with(a_string_including(segment.lines.first.strip))
+    end
+
+    it "失敗：結束 log 記 status=failed、elapsed_secs 與已送出的 message_ids（沒有送出任何段 → []）" do
       digest = digest_with(short_md)
       allow(telegram).to receive(:send_message_detailed).and_return({ ok: false, message_id: nil, error: "HTTP 400：x" })
 
       publisher.call(digest)
 
-      expect(Rails.logger).to have_received(:info).with(a_string_matching(/推送結束 status=failed elapsed_secs=\d+\.\d{3}\z/))
+      expect(Rails.logger).to have_received(:info)
+        .with(a_string_matching(/推送結束 status=failed elapsed_secs=\d+\.\d{3} message_ids=\[\]\z/))
+    end
+
+    it "第 2 段確定未送出：message_ids 只列第 1 段的 id" do
+      digest = digest_with(long_md)
+      allow(telegram).to receive(:send_message_detailed)
+        .and_return({ ok: true, message_id: 2705, error: nil }, { ok: false, message_id: nil, error: "HTTP 400：x" })
+
+      publisher.call(digest)
+
+      expect(Rails.logger).to have_received(:info)
+        .with(a_string_matching(/推送結束 status=failed elapsed_secs=\d+\.\d{3} message_ids=\[2705\]\z/))
+    end
+
+    # 使用者附帶條件：結果不明的段落拿不到 id，不能省略，否則看起來像只發了一段。
+    it "第 2 段逾時結果不明：message_ids 以 ? 標出該段，並註明第 2 段結果不明" do
+      digest = digest_with(long_md)
+      allow(telegram).to receive(:send_message_detailed).and_return(
+        { ok: true, message_id: 2705, error: nil },
+        { ok: false, message_id: nil, error: "Net::ReadTimeout：Net::ReadTimeout", delivery_unknown: true }
+      )
+
+      result = publisher.call(digest)
+
+      expect(result.message_ids).to eq([ 2705 ])
+      expect(Rails.logger).to have_received(:info).with(
+        a_string_matching(/推送結束 status=failed elapsed_secs=\d+\.\d{3} message_ids=\[2705, \?\] 第 2 段結果不明\z/)
+      )
     end
 
     it "沒搶到鎖：不記推送開始／結束（沒有發送）" do

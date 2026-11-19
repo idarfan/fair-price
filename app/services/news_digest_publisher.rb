@@ -58,7 +58,9 @@ class NewsDigestPublisher
   end
   private_class_method :log_takeover
 
-  Result = Data.define(:status, :message_ids, :error) do
+  # message_ids：確定送出的各段 id（失敗或 lock_lost 時是失敗前已送出的段）。
+  # unknown_segment：結果不明（可能已送出、拿不到 id）的段號，沒有則為 nil。
+  Result = Data.define(:status, :message_ids, :error, :unknown_segment) do
     def posted? = status == :posted
   end
 
@@ -100,13 +102,22 @@ class NewsDigestPublisher
 
   # 推送耗時（zhaocaimao_push_fix_spec.md P3）：實測最長耗時 T 決定 stale_secs = max(600, 5 × T)。
   # 用 monotonic clock，不受系統時間調整影響。例外往上丟時不記結束（ensure 仍會清鎖）。
+  # message_ids 讓推送可與群組訊息對照（watchlist-news-digest P5 r1 問題 1(a)）；只印 id，不印 chat_id 與內容。
   def timed(digest)
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     outcome = yield
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
     Rails.logger.info("[NewsDigestPublisher] digest=#{digest.id} 推送結束 status=#{outcome.status} " \
-                      "elapsed_secs=#{format('%.3f', elapsed)}")
+                      "elapsed_secs=#{format('%.3f', elapsed)} #{message_ids_log(outcome)}")
     outcome
+  end
+
+  # 結果不明的段落拿不到 id，以 ? 佔位並註明段號，免得看起來像少發一段。
+  def message_ids_log(outcome)
+    ids  = outcome.message_ids.map(&:to_s)
+    ids += [ "?" ] if outcome.unknown_segment
+    text = "message_ids=[#{ids.join(', ')}]"
+    outcome.unknown_segment ? "#{text} 第 #{outcome.unknown_segment} 段結果不明" : text
   end
 
   def send_all(digest)
@@ -115,11 +126,11 @@ class NewsDigestPublisher
     sent = []
     segments.each_with_index do |segment, i|
       response = send_segment(digest, segment)
-      return fail_at(digest, i + 1, segments.size, response) unless response[:ok]
+      return fail_at(digest, i + 1, segments.size, response, sent) unless response[:ok]
 
       sent << response[:message_id]
     end
-    return lock_lost(digest) if owned(digest).update_all(posted_at: @now.call, post_error: nil).zero?
+    return lock_lost(digest, sent) if owned(digest).update_all(posted_at: @now.call, post_error: nil).zero?
 
     result(:posted, message_ids: sent)
   end
@@ -134,20 +145,21 @@ class NewsDigestPublisher
     { ok: false, message_id: nil, error: "#{e.class}：#{e.message}", delivery_unknown: true }
   end
 
-  def fail_at(digest, index, total, response)
-    outcome = response[:delivery_unknown] ? "結果不明，可能已送出" : "確定未送出"
+  def fail_at(digest, index, total, response, sent)
+    unknown = response[:delivery_unknown] ? index : nil
+    outcome = unknown ? "結果不明，可能已送出" : "確定未送出"
     message = "第 #{index}/#{total} 段起失敗（#{outcome}），重推會從第 1 段重發：#{response[:error]}"
     Rails.logger.error("[NewsDigestPublisher] digest=#{digest.id} #{message}")
-    return lock_lost(digest) if owned(digest).update_all(post_error: message).zero?
+    return lock_lost(digest, sent, unknown) if owned(digest).update_all(post_error: message).zero?
 
-    result(:failed, error: message)
+    result(:failed, message_ids: sent, error: message, unknown_segment: unknown)
   end
 
-  # 鎖過期被接手：本次結果不寫入，免得蓋掉新持有者的結果。已送出的段落無法收回（見規格已知限制）。
-  def lock_lost(digest)
+  # 鎖過期被接手：本次結果不寫入，免得蓋掉新持有者的結果。已送出的段落無法收回（見規格 P6 已知限制）。
+  def lock_lost(digest, sent, unknown = nil)
     message = "推送鎖已被其他請求接手，本次結果未寫入（已送出的段落可能與對方重複）"
     Rails.logger.warn("[NewsDigestPublisher] digest=#{digest.id} #{message}")
-    result(:lock_lost, error: message)
+    result(:lock_lost, message_ids: sent, error: message, unknown_segment: unknown)
   end
 
   # 未設定時回傳錯誤訊息（不搶佔、不丟 500）；設定齊全時建好 TelegramService 並回傳 nil。
@@ -165,5 +177,7 @@ class NewsDigestPublisher
 
   attr_reader :telegram
 
-  def result(status, message_ids: [], error: nil) = Result.new(status: status, message_ids: message_ids, error: error)
+  def result(status, message_ids: [], error: nil, unknown_segment: nil)
+    Result.new(status: status, message_ids: message_ids, error: error, unknown_segment: unknown_segment)
+  end
 end
