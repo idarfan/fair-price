@@ -1,5 +1,7 @@
 # 招財貓推送：切段單位與推送鎖修正（patch 規格）
 
+> **🔒 已結案（2026-11-19）：P0–P4 全部 PASS，內容已併入母規格 `watchlist-news-digest.md` P5**（行為、文案、600 秒定案），已知限制移到母規格 P6。之後的 session **不要再讀本檔**，一律以母規格為準；本檔只保留作為歷史紀錄。
+
 ## 問題回報（給使用者看）
 
 - **時間**：2026-11-15 15:41
@@ -32,6 +34,7 @@
 | P2 | 推送鎖：原子搶鎖＋失效接手 | ✅ | `NewsDigestPublisher.claim_lock`（`CLAIM_SQL`）：一句 `UPDATE news_digests AS d SET posting_started_at = now() FROM (SELECT id, posting_started_at AS previous_started_at FROM news_digests WHERE id = :id FOR UPDATE) AS o WHERE d.id = o.id AND d.posted_at IS NULL AND (d.posting_started_at IS NULL OR d.posting_started_at < now() - make_interval(secs => :stale_secs)) RETURNING o.previous_started_at`；0 筆 → 提示「推送進行中」。`stale_secs` 讀 `NEWS_DIGEST_PUSH_STALE_SECS`，預設 `DEFAULT_STALE_SECS = 600`（程式註明未驗證，P3 取代）。接手過期鎖寫 warn log「接手過期的推送鎖 digest=… previous_posting_started_at=… stale_secs=…」。ensure 清鎖保留。spec：`test_lock_blocks_concurrent`／`test_lock_takeover_when_stale`／`test_lock_not_taken_when_fresh`／`test_lock_cleared_on_exception`＋預設值、`call` 遇未過期鎖／過期鎖各 1 例。`spec/services/news_digest_publisher_spec.rb` 14 examples, 0 failures；P5 相關五支 spec 64 examples, 0 failures。突變：拿掉失效條件 → 2 敗（接手兩例）；拿掉 ensure → 1 敗（`test_lock_cleared_on_exception`）；還原全綠。**偏離**：(1) 為了在 log 寫出舊的 `posting_started_at`，用 `FROM (SELECT … FOR UPDATE) RETURNING` 取舊值（`RETURNING` 只回傳新值），仍是一句 SQL；(2) WHERE 多了 `posted_at IS NULL`，延續使用者 P5 裁示「已推送後端也要擋」，記憶體裡的 digest 過時也搶不到。 | 異端審查官表示: VERDICT: PASS（同上；質詢 1：過期鎖被接手後原持有者的 release 會清掉新鎖，P3 定案時待使用者裁示 (a) 記入已知限制／(b) 令牌式 release；質詢 2：母規格 P5 防連點條文須改為依本規格 P2；質詢 3：`send_message_detailed` 未接住的網路例外會讓 publish 500 且不寫 post_error，P5 收尾前處理）。r2 PASS（verdict-zhaocaimao-push-fix-P0-P2-r2.md；質詢 1(b)、2、3 修正於 `e3b92be`，show 頁按鈕實頁 e2e 於 `78901ce`；附註：P3 動到 publisher 時順手改正 `claim_lock` 註解的精度說法；show 頁內文排版樣式待使用者在 P7 前決定要不要補） |
 | P3 | 實測推送耗時，定失效時間 | ✅ | 推送開始／結束 info log：`推送開始 segments=N`、`推送結束 status=… elapsed_secs=…`（monotonic clock，秒，小數 3 位；spec 3 例）。實測（2026-11-15，經使用者同意發到私人對話 `TELEGRAM_CHAT_ID`）：內容是 `NewsDigestService` 真實爬取的 TSM／UMC／SQQQ（3 檔＝目前一份的最大量，1731 字、HTML 1862 字、1 段）；每次插入過去日期的暫時快報，走完整 publisher 路徑後刪除（`NewsDigest.count` → 0）。3 次：`elapsed_secs` 1.367／1.125／1.195；整段（含搶鎖、寫入、清鎖）1.559／1.227／1.221；message_id 2702／2703／2704。**T = 1.559**，`stale_secs = max(600, 5 × 1.559 = 7.8)` = **600**；`DEFAULT_STALE_SECS` 維持 600（`.env` 沒有設定 `NEWS_DIGEST_PUSH_STALE_SECS`，程式預設值就是生效值）。順手改正 `claim_lock` 註解（P2 r2 附註）。 | 異端審查官表示: VERDICT: PASS（verdict-zhaocaimao-push-fix-P3-r1.md；附註：T 只代表單段推送，預設檔數調高時要重量） |
 | P4 | CHAT_ID 設定與首發 | ✅ | 使用者 11/15 指定招財貓群組＝「歐歐是隻黑魯魯的發財貓」：`ZHAOCAIMAO_CHAT_ID=-1003595186894`（負數、`-100` 開頭）寫入 `.env`；`.env.example` 由使用者補 `ZHAOCAIMAO_CHAT_ID=` 空值行（92be5f2）。`getChat` → `ok=true type=supergroup title=歐歐是隻黑魯魯的發財貓`，使用者回覆確認。`pm2 restart fairprice-rails` 讓新設定生效（使用者同意）。首發：11/15 美東週日不在爬取時段，依使用者裁示等到 11/19 台北 21:00 後，用 Playwright 在實頁 `/watchlist/news_digests` 按「立即產生」（digest 5，TSM／UMC／SQQQ，爬取 28.3 秒）→「推送到招財貓」：提示「已推送到招財貓（1 段）」，log `推送開始 segments=1`→`推送結束 status=posted elapsed_secs=1.974`，DB `posted_at=2026-11-19 21:49:59`、`post_error=nil`、`posting_started_at=nil`。**1 則訊息。** | 異端審查官表示: VERDICT: PASS（verdict-zhaocaimao-push-fix-P4-r1.md；P0–P4 全部完成） |
+| 結案 | 已併入母規格 P5 | 🔒 結案 | 2026-11-19：行為、文案、`NEWS_DIGEST_PUSH_STALE_SECS = 600` 已 patch 進 `watchlist-news-digest.md` P5；三條已知限制移到母規格 P6。之後以母規格為準。 | |
 
 規則：
 
@@ -90,12 +93,12 @@ ls docs/specs 2>/dev/null | grep -i -e zhaocai -e push -e 招財
           OR posting_started_at < now() - make_interval(secs => :stale_secs))
    ```
    影響筆數是 1 才能推送；是 0 就擋下，並提示「推送進行中」。
-2. `stale_secs` 從設定讀取，預設 600。**600 是推估值，未驗證**，P3 會用實測值取代。
+2. `stale_secs` 從設定讀取，預設 600。~~600 是推估值，未驗證~~（P3 實測定案，首發 1.974 秒再次確認）。
    - P3 實測後：T = 1.559 秒，`max(600, 5 × T)` = 600，`DEFAULT_STALE_SECS` 維持 600，程式註解改為實測紀錄。
 3. 接手過期的鎖時（原本的 `posting_started_at` 不是 NULL），寫一筆 warn log。內容要有舊的 `posting_started_at` 和 `stale_secs`。
 4. 保留現有行為：發送結束時，不論成功、失敗或非預期例外，都要清掉 `posting_started_at`。
    - r2（質詢 1(b)，使用者裁示）：只清自己的鎖。令牌是搶鎖 SQL `RETURNING` 回來的 DB 實際值（微秒），清鎖與寫入 `posted_at`／`post_error` 都附 `posting_started_at = 令牌`；影響 0 筆表示鎖已被接手，不清、不寫，回 `lock_lost` 並寫 warn log。
-5. **已知限制**（r2 使用者裁示）：鎖過期被接手時，A 與 B 仍可能同時在發，同一份快報可能重複推送。只能靠 `NEWS_DIGEST_PUSH_STALE_SECS` 大於最長推送耗時來避免；這個值要等 P3 實測後再定，在那之前標為**未驗證**。
+5. **已知限制**（r2 使用者裁示）：鎖過期被接手時，A 與 B 仍可能同時在發，同一份快報可能重複推送。只能靠 `NEWS_DIGEST_PUSH_STALE_SECS` 大於最長推送耗時來避免；~~這個值要等 P3 實測後再定，在那之前標為未驗證~~（已定案 600；限制本身移到母規格 P6 已知限制第 3 條）。
    - P3 實測後：正常推送約 1.2–1.6 秒，600 秒是它的 380 倍以上。最壞情況是 Telegram 連線或讀取逾時：每段 HTTP timeout 10 秒，連線加讀取約 20 秒，目前一份 1 段，仍遠小於 600。限制本身仍存在（程序卡住超過 600 秒才會被接手）。
 
 **測試**：
