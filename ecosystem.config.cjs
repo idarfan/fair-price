@@ -124,5 +124,18 @@ module.exports = {
       autorestart: false,
       watch: false,
     },
+
+    // ── 招財貓新聞快報（watchlist-news-digest P6）：cron 為 UTC，*/15 12-14 ＝ 台北 20:00–22:59 每 15 分鐘
+    // 美東 08:00 起才可爬（冬令台北 21:00、夏令 20:00），由 rake 內 MarketCalendar 判斷；今日已有快報則略過。
+    // pm2 start／resurrect 時會立刻跑一次，時段外只會記「非爬取時段，略過」。
+    {
+      name: 'news-digest-run',
+      script: './bin/news-digest-run.sh',
+      cwd: '/home/idarfan/fairprice',
+      interpreter: '/bin/bash',
+      cron_restart: '*/15 12-14 * * *',
+      autorestart: false,
+      watch: false,
+    },
   ],
 }
