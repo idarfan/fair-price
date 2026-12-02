@@ -12,8 +12,14 @@ RSpec.describe LeapsIvSnapshotRunner do
   end
   let(:services) { {} }
 
-  def fetch_log!(symbol, status, at: 1.day.ago, type: "leaps")
-    FetchLog.create!(symbol: symbol, fetch_type: type, status: status, fetched_at: at)
+  def fetch_log!(symbol, status, at: 1.day.ago, type: "leaps", detail: nil)
+    FetchLog.create!(symbol: symbol, fetch_type: type, status: status, fetched_at: at, error_detail: detail)
+  end
+
+  # 排程對單一標的寫下的兩筆成功紀錄（IV 曲面＋Barchart 歷史）
+  def scheduled_success!(symbol, at:)
+    fetch_log!(symbol, "success", at: at, type: "leaps_iv_surface", detail: "source=scheduled points=100 cm540=0.4")
+    fetch_log!(symbol, "success", at: at, type: "barchart_iv_history", detail: "mode=latest rows=1")
   end
 
   def stub_service(symbol, iv: { status: "success", errors: [], points: 115, cm540: 0.42794 },
@@ -165,6 +171,68 @@ RSpec.describe LeapsIvSnapshotRunner do
     it "不支援的 cron 字串：照跑並寫 warn" do
       expect(runner.early_fire?("*/30 6 * * *", now: early)).to be(false)
       expect(log.string).to include("無法判斷提早觸發，照常執行")
+    end
+  end
+
+  # pm2 同一輪晚到的重複觸發：本輪（上一次排定時間起）已成功的標的略過，只補抓沒成功的。
+  describe "#run 帶 cron（pm2 重複觸發）" do
+    let(:cron) { "0 6 * * 2-6" }
+    let(:now)  { Time.utc(2026, 12, 2, 6, 26) }
+
+    before { config["watchlist"] = %w[AMD NOK TSM] }
+
+    it "本輪已成功的標的略過，只抓沒成功的，log 寫略過清單" do
+      scheduled_success!("NOK", at: Time.utc(2026, 12, 2, 6, 5))
+      scheduled_success!("TSM", at: Time.utc(2026, 12, 2, 6, 10))
+      fetch_log!("AMD", "error", at: Time.utc(2026, 12, 2, 6, 2), type: "leaps_iv_surface", detail: "source=scheduled x")
+      stub_service("AMD")
+
+      expect(runner.run(cron: cron, now: now)).to eq("AMD" => :ok)
+      expect(BarchartScraperService).not_to have_received(:new).with("NOK")
+      expect(log.string).to include("本輪已成功，略過：NOK,TSM")
+    end
+
+    it "全部已成功：不抓任何標的、回空 hash、log 寫整輪略過" do
+      %w[AMD NOK TSM].each { |s| scheduled_success!(s, at: Time.utc(2026, 12, 2, 6, 5)) }
+      allow(BarchartScraperService).to receive(:new)
+
+      expect(runner.run(cron: cron, now: now)).to eq({})
+      expect(BarchartScraperService).not_to have_received(:new)
+      expect(LeapsIvCdpLock).not_to have_received(:exclusive)
+      expect(log.string).to include("本輪標的皆已成功，整輪略過")
+    end
+
+    it "只有一半成功不算（IV 成功但 Barchart 失敗要重抓）" do
+      %w[AMD TSM].each { |s| scheduled_success!(s, at: Time.utc(2026, 12, 2, 6, 5)) }
+      fetch_log!("NOK", "success", at: Time.utc(2026, 12, 2, 6, 5), type: "leaps_iv_surface", detail: "source=scheduled p")
+      fetch_log!("NOK", "error", at: Time.utc(2026, 12, 2, 6, 5), type: "barchart_iv_history", detail: "mode=latest x")
+      stub_service("NOK")
+
+      expect(runner.run(cron: cron, now: now)).to eq("NOK" => :ok)
+    end
+
+    it "上一輪（昨天）的成功與互動查詢（source=adhoc）的 IV 不算本輪" do
+      scheduled_success!("AMD", at: Time.utc(2026, 12, 1, 6, 5))
+      fetch_log!("NOK", "success", at: Time.utc(2026, 12, 2, 6, 5), type: "leaps_iv_surface", detail: "source=adhoc p")
+      fetch_log!("NOK", "success", at: Time.utc(2026, 12, 2, 6, 5), type: "barchart_iv_history", detail: "mode=latest")
+      %w[AMD NOK TSM].each { |s| stub_service(s) }
+
+      expect(runner.run(cron: cron, now: now).keys).to eq(%w[AMD NOK TSM])
+    end
+
+    it "沒有 cron（手動執行）：照常全部重抓" do
+      %w[AMD NOK TSM].each { |s| scheduled_success!(s, at: 1.minute.ago) }
+      %w[AMD NOK TSM].each { |s| stub_service(s) }
+
+      expect(runner.run.keys).to eq(%w[AMD NOK TSM])
+    end
+
+    it "不支援的 cron 字串：照常全部抓並寫 warn" do
+      %w[AMD NOK TSM].each { |s| scheduled_success!(s, at: Time.utc(2026, 12, 2, 6, 5)) }
+      %w[AMD NOK TSM].each { |s| stub_service(s) }
+
+      expect(runner.run(cron: "*/30 6 * * *", now: now).keys).to eq(%w[AMD NOK TSM])
+      expect(log.string).to include("無法判斷本輪起點，照常全部抓")
     end
   end
 

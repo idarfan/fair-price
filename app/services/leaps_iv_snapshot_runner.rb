@@ -20,9 +20,19 @@ class LeapsIvSnapshotRunner
     @config = config
   end
 
-  # 回傳 { "TSM" => :ok, ... }
-  def run
-    symbols = target_symbols
+  # 回傳 { "TSM" => :ok, ... }；本輪標的皆已成功時回 {}。
+  # cron（pm2 的 cron_restart）有值時，本輪（上一次排定時間起）已成功的標的略過，只補抓沒成功的：
+  # pm2 會在同一輪晚到重複觸發（2026-12-02 14:02 跑完、14:26 又整輪重抓 7 檔）。手動執行沒有 cron，一律全抓。
+  def run(cron: nil, now: Time.now.utc)
+    candidates = target_symbols
+    done       = done_this_round(candidates, cron, now)
+    @logger.info("[snapshot] 本輪已成功，略過：#{done.join(',')}") if done.any?
+    symbols = candidates - done
+    if candidates.any? && symbols.empty?
+      @logger.info("[snapshot] 本輪標的皆已成功，整輪略過")
+      return {}
+    end
+
     @logger.info("[snapshot] 開始：#{symbols.size} 個標的 #{symbols.join(',')}")
     results = symbols.each_with_index.to_h do |sym, i|
       sleep YIELD_GAP_S if i.positive? # 讓等鎖的互動查詢先做
@@ -77,6 +87,21 @@ class LeapsIvSnapshotRunner
     FetchLog.where(fetch_type: "leaps", status: QUERY_STATUSES)
             .where(fetched_at: RECENT_DAYS.days.ago..)
             .distinct.order(:symbol).pluck(:symbol)
+  end
+
+  # 本輪起點（cron 上一次排定時間）之後，IV 曲面（排程寫的，source=scheduled）與 Barchart 歷史都成功的標的。
+  # 互動查詢的 Barchart 歷史一樣是當天資料，所以不限來源；IV 曲面互動查詢走另一條路徑，只認排程的。
+  def done_this_round(symbols, cron, now)
+    return [] if cron.blank? || symbols.empty?
+
+    since = LeapsIvCronGuard.new(cron).prev_at(now)
+    ok    = FetchLog.where(symbol: symbols, status: "success", fetched_at: since..)
+    iv    = ok.where(fetch_type: "leaps_iv_surface").where("error_detail LIKE ?", "source=scheduled%").distinct.pluck(:symbol)
+    hist  = ok.where(fetch_type: "barchart_iv_history").distinct.pluck(:symbol)
+    symbols & iv & hist
+  rescue LeapsIvCronGuard::Unsupported => e
+    @logger.warn("[snapshot] cron #{cron.inspect} 無法判斷本輪起點，照常全部抓：#{e.message}")
+    []
   end
 
   def snapshot(symbol)

@@ -11,8 +11,8 @@ namespace :leaps_iv do
       next
     end
 
-    results = runner.run
-    puts results.map { |sym, r| "#{sym}=#{r}" }.join(" ")
+    results = runner.run(cron: ENV["cron_restart"])
+    puts results.empty? ? "本輪標的皆已成功，略過" : results.map { |sym, r| "#{sym}=#{r}" }.join(" ")
     exit 1 if results.any? && results.values.all?(:error)
   end
 
